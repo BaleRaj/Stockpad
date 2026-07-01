@@ -1,0 +1,292 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ItemCategory {
+  LAPTOP
+  SERVER
+  COMPONENT
+  PERIPHERAL
+}
+
+enum StockType {
+  INDIVIDUAL
+  BULK_QTY
+}
+
+enum SourceType {
+  BULK
+  BUYBACK
+}
+
+enum ItemStatus {
+  IN_STOCK
+  SOLD
+  DAMAGED
+  UNDER_REPAIR
+  RETURNED
+}
+
+enum ItemGrade {
+  A
+  B
+  C
+}
+
+enum ReturnResolution {
+  REPLACED
+  REFUNDED
+  DAMAGED
+}
+
+enum DamageDisposition {
+  SCRAP
+  REPAIR
+  SELL_PARTS
+}
+
+enum CompanyType {
+  BUYER
+  SELLER
+  BOTH
+}
+
+enum PaymentType {
+  CASH
+  GPAY
+  CREDIT
+}
+
+// ─── Company Masters ─────────────────────────────────────
+
+model Company {
+  id         String      @id @default(cuid())
+  name       String
+  short_name String?
+  gst_number String?
+  phone      String?
+  location   String?
+  type       CompanyType @default(BOTH)
+  purchases  BulkPurchase[]
+  orders     Order[]
+  createdAt  DateTime    @default(now())
+  updatedAt  DateTime    @updatedAt
+}
+
+// ─── Supplier (legacy) ───────────────────────────────────
+
+model Supplier {
+  id             String         @id @default(cuid())
+  name           String
+  phone          String?
+  email          String?
+  city           String?
+  notes          String?
+  bulk_purchases BulkPurchase[]
+  createdAt      DateTime       @default(now())
+}
+
+// ─── Bulk Purchases ──────────────────────────────────────
+
+model BulkPurchase {
+  id            String    @id @default(cuid())
+  company       Company?  @relation(fields: [companyId], references: [id])
+  companyId     String?
+  supplier      Supplier? @relation(fields: [supplierId], references: [id])
+  supplierId    String?
+  supplier_name String?
+  location      String?
+  date          DateTime  @default(now())
+  total_cost    Decimal   @db.Decimal(10, 2)
+  notes         String?
+  items         Item[]
+  createdAt     DateTime  @default(now())
+}
+
+// ─── Customers ───────────────────────────────────────────
+
+model Customer {
+  id            String   @id @default(cuid())
+  name          String
+  phone         String?
+  email         String?
+  address       String?
+  gst_number    String?
+  orders        Order[]
+  buyback_items Item[]   @relation("BuybackSource")
+  createdAt     DateTime @default(now())
+}
+
+// ─── Items ───────────────────────────────────────────────
+
+model Item {
+  id               String        @id @default(cuid())
+  sku              String        @unique
+  category         ItemCategory
+  stock_type       StockType
+  brand            String
+  model_name       String
+  serial_number    String?
+  processor        String?
+  ram_size         String?
+  storage          String?
+  display_size     String?
+  operating_system String?
+  specs_summary    String?
+  grade            ItemGrade?
+  condition_notes  String?
+  quantity         Int           @default(1)
+  min_quantity     Int           @default(1)
+  cost_price       Decimal       @db.Decimal(10, 2)
+  selling_price    Decimal       @db.Decimal(10, 2)
+  status           ItemStatus    @default(IN_STOCK)
+  source_type      SourceType
+  bulk_purchase    BulkPurchase? @relation(fields: [bulkPurchaseId], references: [id])
+  bulkPurchaseId   String?
+  bought_from      Customer?     @relation("BuybackSource", fields: [boughtFromId], references: [id])
+  boughtFromId     String?
+  order_items      OrderItem[]
+  damage_logs      DamageLog[]
+  return_items     ReturnItem[]
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  @@index([status])
+  @@index([category])
+  @@index([sku])
+}
+
+// ─── Orders ──────────────────────────────────────────────
+
+model Order {
+  id           String      @id @default(cuid())
+  invoice_no   String      @unique
+  customer     Customer    @relation(fields: [customerId], references: [id])
+  customerId   String
+  company      Company?    @relation(fields: [companyId], references: [id])
+  companyId    String?
+  order_items  OrderItem[]
+  total        Decimal     @db.Decimal(10, 2)
+  payment_type PaymentType @default(CASH)
+  payment_ref  String?
+  is_gst       Boolean     @default(false)
+  buyer_gst    String?
+  gst_amount   Decimal?    @db.Decimal(10, 2)
+  invoice      Invoice?
+  returns      Return[]
+  notes        String?
+  createdAt    DateTime    @default(now())
+
+  @@index([customerId])
+}
+
+model OrderItem {
+  id         String  @id @default(cuid())
+  order      Order   @relation(fields: [orderId], references: [id])
+  orderId    String
+  item       Item    @relation(fields: [itemId], references: [id])
+  itemId     String
+  quantity   Int     @default(1)
+  unit_price Decimal @db.Decimal(10, 2)
+  discount   Decimal @db.Decimal(10, 2) @default(0)
+  line_total Decimal @db.Decimal(10, 2)
+
+  @@index([orderId])
+  @@index([itemId])
+}
+
+model Invoice {
+  id        String   @id @default(cuid())
+  order     Order    @relation(fields: [orderId], references: [id])
+  orderId   String   @unique
+  pdf_path  String?
+  createdAt DateTime @default(now())
+}
+
+// ─── Returns ─────────────────────────────────────────────
+
+model Return {
+  id         String           @id @default(cuid())
+  order      Order            @relation(fields: [orderId], references: [id])
+  orderId    String
+  items      ReturnItem[]
+  reason     String
+  resolution ReturnResolution
+  notes      String?
+  createdAt  DateTime         @default(now())
+}
+
+model ReturnItem {
+  id       String @id @default(cuid())
+  return   Return @relation(fields: [returnId], references: [id])
+  returnId String
+  item     Item   @relation(fields: [itemId], references: [id])
+  itemId   String
+  quantity Int    @default(1)
+}
+
+// ─── Damage Logs ─────────────────────────────────────────
+
+model DamageLog {
+  id          String            @id @default(cuid())
+  item        Item              @relation(fields: [itemId], references: [id])
+  itemId      String
+  reason      String
+  disposition DamageDisposition
+  repair_cost Decimal?          @db.Decimal(10, 2)
+  resolved_at DateTime?
+  notes       String?
+  createdAt   DateTime          @default(now())
+}
+
+// ─── Expenses ────────────────────────────────────────────
+
+model Expense {
+  id           String      @id @default(cuid())
+  date         DateTime    @default(now()) @db.Date
+  description  String
+  amount       Decimal     @db.Decimal(10, 2)
+  payment_type PaymentType @default(CASH)
+  category     String?
+  createdAt    DateTime    @default(now())
+}
+
+// ─── Workers ─────────────────────────────────────────────
+
+model Worker {
+  id         String             @id @default(cuid())
+  name       String
+  phone      String?
+  role       String?
+  daily_wage Decimal?           @db.Decimal(10, 2)
+  active     Boolean            @default(true)
+  attendance WorkerAttendance[]
+  advances   WorkerAdvance[]
+  createdAt  DateTime           @default(now())
+}
+
+model WorkerAttendance {
+  id        String   @id @default(cuid())
+  worker    Worker   @relation(fields: [workerId], references: [id])
+  workerId  String
+  date      DateTime @db.Date
+  present   Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  @@unique([workerId, date])
+}
+
+model WorkerAdvance {
+  id        String   @id @default(cuid())
+  worker    Worker   @relation(fields: [workerId], references: [id])
+  workerId  String
+  amount    Decimal  @db.Decimal(10, 2)
+  note      String?
+  date      DateTime @default(now()) @db.Date
+  createdAt DateTime @default(now())
+}
