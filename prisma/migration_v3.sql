@@ -1,6 +1,6 @@
 -- Migration v3: purchase records, buyback sellers, payments & credit, advance bookings,
 -- returns/damage tracking, expense fields, business settings, new categories,
--- staff logins and the activity log.
+-- staff logins and the activity log, serial numbers and warranty, and replacement units on the bill.
 --
 -- Run this in pgAdmin Query Tool (same way as migration.sql and migration_v2.sql),
 -- or:  psql -U <user> -d <database> -f prisma/migration_v3.sql
@@ -231,3 +231,13 @@ ALTER TABLE "Return"     ADD COLUMN IF NOT EXISTS "serial_note"        TEXT;
 ALTER TABLE "Return"     ADD COLUMN IF NOT EXISTS "replacement_serial" TEXT;
 ALTER TABLE "ReturnItem" ADD COLUMN IF NOT EXISTS "serial_received"    TEXT;
 ALTER TABLE "ReturnItem" ADD COLUMN IF NOT EXISTS "serial_matched"     BOOLEAN;
+
+-- ─── 17. Replacement units on the bill ─────────────────
+-- A unit given as a replacement goes on the original bill as a no-charge line, linked to the return
+-- that gave it, so it prints on the bill with its own serial and warranty and can be returned again.
+ALTER TABLE "OrderItem" ADD COLUMN IF NOT EXISTS "fromReturnId" TEXT;
+ALTER TABLE "OrderItem" DROP CONSTRAINT IF EXISTS "OrderItem_fromReturnId_fkey";
+ALTER TABLE "OrderItem"
+  ADD CONSTRAINT "OrderItem_fromReturnId_fkey"
+  FOREIGN KEY ("fromReturnId") REFERENCES "Return"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+CREATE INDEX IF NOT EXISTS "OrderItem_fromReturnId_idx" ON "OrderItem"("fromReturnId");

@@ -7,11 +7,16 @@ import { MODE_WORD, orderMoney, rupees, round2 } from "@/lib/money";
 import { ORDER_INCLUDE } from "@/lib/orders";
 import { HttpError, jsonError, validationError, readJson } from "@/lib/http";
 import { withAuth, type AuthContext } from "@/lib/require-auth";
-import { localDateString } from "@/lib/dates";
-import { normalizeSerial, serialRequired, shortDate, warrantyState, warrantyText } from "@/lib/item-text";
+import { dateOnly, localDateString } from "@/lib/dates";
+import {
+  REST_OF_ORIGINAL, WARRANTY_CODES, itemDetails, normalizeSerial, serialRequired, shortDate, warrantyState, warrantyText, warrantyUntil,
+  type WarrantyCode,
+} from "@/lib/item-text";
+import { currentLine, paidPerUnitOf } from "@/lib/replacements";
+import { getSettings } from "@/lib/settings";
 import { assertSerialsFree } from "@/lib/serials";
 import { skuList } from "@/lib/activity";
-import type { Item, OrderItem } from "@prisma/client";
+import type { Item, OrderItem, Prisma } from "@prisma/client";
 
 /** The serial the unit was sold with on this bill line: the bill's copy, or for bills made before
  *  that copy existed, the serial on the unit's record. */
@@ -27,6 +32,27 @@ type SerialCheck = { received: string; matched: boolean; soldWith: string | null
 function warrantyOf(line: OrderItem, today: string) {
   const until = line.warranty_until?.toISOString().slice(0, 10) ?? null;
   return { period: line.warranty_period, until, text: warrantyText(line.warranty_period, until), state: warrantyState(line.warranty_period, until, today) };
+}
+
+/** The warranty a replacement leaves with:
+ *  - the one chosen at the counter: a fresh period from today, or the rest of the original warranty;
+ *  - with no choice, the rest of the original warranty when the replaced line has an end date,
+ *    No warranty when it was sold with none, else the Settings default for the replacement's category. */
+function replacementWarranty(
+  chosen: WarrantyCode | typeof REST_OF_ORIGINAL | undefined, replaced: OrderItem[], fallback: WarrantyCode | undefined, today: string,
+): { period: string; until: string | null } {
+  const ends = replaced.map(l => (l.warranty_period !== "NONE" && l.warranty_until ? l.warranty_until.toISOString().slice(0, 10) : null));
+  // With several units replaced at once, the earliest end date is carried over.
+  const carried = ends.every(Boolean) ? (ends as string[]).sort()[0] : null;
+  if (chosen === REST_OF_ORIGINAL) {
+    if (!carried) throw new HttpError(400, "The original bill has no warranty to carry over. Choose the warranty for the replacement");
+    return { period: REST_OF_ORIGINAL, until: carried };
+  }
+  if (chosen) return { period: chosen, until: warrantyUntil(today, chosen) };
+  if (carried) return { period: REST_OF_ORIGINAL, until: carried };
+  if (replaced.every(l => l.warranty_period === "NONE")) return { period: "NONE", until: null };
+  if (!fallback) throw new HttpError(400, "Choose the warranty for the replacement");
+  return { period: fallback, until: warrantyUntil(today, fallback) };
 }
 
 const ReturnSchema = z.object({
@@ -45,6 +71,8 @@ const ReturnSchema = z.object({
   // CREDIT = adjust against what the customer still owes (no money paid out)
   refund_mode:    z.enum(["CASH", "GPAY", "BANK", "CREDIT"]).optional(),
   replacementSku: z.string().trim().optional().transform(v => v ? v.toUpperCase() : undefined),
+  // Empty = the rest of the original warranty when the bill has one (see replacementWarranty)
+  replacementWarranty: z.enum([...WARRANTY_CODES, REST_OF_ORIGINAL], { error: "Choose a warranty from the list" }).optional(),
   notes:          z.string().trim().optional().transform(v => v || undefined),
 });
 
@@ -73,13 +101,10 @@ async function handleGET(req: NextRequest) {
 
   const today = localDateString();
   const bills = orders.map(o => {
-    const lines = o.order_items.filter(li => li.itemId === item.id);
-    const sold = lines.reduce((a, li) => a + li.quantity, 0);
-    const lineTotal = lines.reduce((a, li) => a + Number(li.line_total), 0);
+    // A unit can be on a bill twice: sold, then given back as a replacement. Its current line is the latest.
+    const sold = o.order_items.filter(li => li.itemId === item.id).reduce((a, li) => a + li.quantity, 0);
     const returned = o.returns.flatMap(r => r.items).filter(ri => ri.itemId === item.id).reduce((a, ri) => a + ri.quantity, 0);
-    const subtotal = o.order_items.reduce((a, li) => a + Number(li.line_total), 0);
-    // What the customer paid per unit, including their share of GST
-    const paidPerUnit = sold ? round2((lineTotal / sold) * (subtotal ? Number(o.total) / subtotal : 1)) : 0;
+    const line = currentLine(o, item.id);
     return {
       orderId:     o.id,
       invoice_no:  o.invoice_no,
@@ -89,11 +114,11 @@ async function handleGET(req: NextRequest) {
       sold,
       returned,
       returnable:  Math.max(0, sold - returned),
-      paidPerUnit,
+      paidPerUnit: paidPerUnitOf(o, item.id), // with its share of GST; a replacement at the price of the unit it replaced
       balanceDue:  orderMoney(o).balance,
-      serial:      lines[0] ? billSerial(lines[0]) : null,
-      needsSerial: lines[0] ? needsSerialCheck(lines[0]) : false,
-      warranty:    lines[0] ? warrantyOf(lines[0], today) : null,
+      serial:      line ? billSerial(line) : null,
+      needsSerial: line ? needsSerialCheck(line) : false,
+      warranty:    line ? warrantyOf(line, today) : null,
     };
   }).filter(b => b.returnable > 0);
 
@@ -113,7 +138,9 @@ async function handlePOST(req: NextRequest, _ctx: unknown, auth: AuthContext) {
     if (d.resolution === "REPLACED" && refund > 0) throw new HttpError(400, "A replacement has no refund. Use Refund instead");
     if (d.resolution === "REPLACED" && !d.replacementSku) throw new HttpError(400, "Scan or type the replacement item's SKU");
 
+    const warrantyDefaults = d.resolution === "REPLACED" ? (await getSettings()).warranty_defaults : {};
     let invoiceNo = "";
+    let given = ""; // the replacement's warranty, for the activity log
     const checks: string[] = []; // serial and warranty findings, for the activity log
     const ret = await db.$transaction(async tx => {
       const order = await tx.order.findUnique({ where: { id: d.orderId }, include: ORDER_INCLUDE });
@@ -126,13 +153,13 @@ async function handlePOST(req: NextRequest, _ctx: unknown, auth: AuthContext) {
 
       // Validate quantities against what was sold on this bill minus earlier returns
       const today = localDateString();
-      const returnedItems: { item: Item; quantity: number; serialCheck: SerialCheck | null; warrantyEnded: string | null }[] = [];
+      const returnedItems: { item: Item; line: OrderItem; quantity: number; serialCheck: SerialCheck | null; warrantyEnded: string | null }[] = [];
       for (const ri of d.items) {
         const sold = order.order_items.filter(li => li.itemId === ri.itemId).reduce((a, li) => a + li.quantity, 0);
         if (!sold) throw new HttpError(400, "This item is not on the selected bill");
         const already = order.returns.flatMap(r => r.items).filter(x => x.itemId === ri.itemId).reduce((a, x) => a + x.quantity, 0);
         if (ri.quantity > sold - already) throw new HttpError(400, `Only ${sold - already} unit(s) of this item can still be returned on this bill`);
-        const line = order.order_items.find(li => li.itemId === ri.itemId)!;
+        const line = currentLine(order, ri.itemId)!;
         const item = line.item;
 
         // Is this the unit that was sold? Compare the serial on the machine with the bill.
@@ -155,7 +182,7 @@ async function handlePOST(req: NextRequest, _ctx: unknown, auth: AuthContext) {
           serialCheck = { received, matched, soldWith };
         }
         const w = warrantyOf(line, today).state;
-        returnedItems.push({ item, quantity: ri.quantity, serialCheck, warrantyEnded: w.kind === "ended" ? w.until : null });
+        returnedItems.push({ item, line, quantity: ri.quantity, serialCheck, warrantyEnded: w.kind === "ended" ? w.until : null });
       }
       const anyMismatch = returnedItems.some(r => r.serialCheck && !r.serialCheck.matched);
       for (const { item, serialCheck: c, warrantyEnded } of returnedItems) {
@@ -187,12 +214,15 @@ async function handlePOST(req: NextRequest, _ctx: unknown, auth: AuthContext) {
         }
       }
 
-      // 2. Replacement given to the customer leaves stock
+      // 2. Replacement given to the customer leaves stock and goes on this bill at no charge
       let replacementItemId: string | undefined;
       let replacementSerial: string | null = null;
+      let replacementLine: Prisma.OrderItemUncheckedCreateWithoutFromReturnInput | undefined;
       if (d.resolution === "REPLACED" && d.replacementSku) {
         const rep = await tx.item.findUnique({ where: { sku: d.replacementSku } });
         if (!rep) throw new HttpError(400, `No item with SKU ${d.replacementSku}`);
+        const w = replacementWarranty(d.replacementWarranty, returnedItems.map(r => r.line), warrantyDefaults[rep.category], today);
+        given = warrantyText(w.period, w.until);
         if (rep.stock_type === "INDIVIDUAL") {
           if (totalQty !== 1) throw new HttpError(400, "A single-unit replacement can only replace one returned unit");
           // The replacement leaves the shop with its serial number on record, like any sale.
@@ -210,6 +240,18 @@ async function handlePOST(req: NextRequest, _ctx: unknown, auth: AuthContext) {
           if (r.count === 0) throw new HttpError(409, `Not enough stock of ${rep.sku} for the replacement`);
         }
         replacementItemId = rep.id;
+        replacementLine = {
+          orderId:         order.id,
+          itemId:          rep.id,
+          quantity:        rep.stock_type === "INDIVIDUAL" ? 1 : totalQty,
+          unit_price:      0,
+          discount:        0,
+          line_total:      0,
+          serial_number:   rep.stock_type === "INDIVIDUAL" ? replacementSerial : null,
+          warranty_period: w.period,
+          warranty_until:  w.until ? dateOnly(w.until) : null,
+          item_details:    itemDetails(rep),
+        };
       }
 
       return tx.return.create({
@@ -223,6 +265,7 @@ async function handlePOST(req: NextRequest, _ctx: unknown, auth: AuthContext) {
           replacement_serial: replacementSerial,
           serial_note:   anyMismatch ? d.serial_note : undefined,
           notes:         d.notes,
+          replacementLines: replacementLine ? { create: replacementLine } : undefined,
           items: {
             create: d.items.map(i => {
               const check = returnedItems.find(r => r.item.id === i.itemId)?.serialCheck;
@@ -236,7 +279,8 @@ async function handlePOST(req: NextRequest, _ctx: unknown, auth: AuthContext) {
 
     const outcome = d.resolution === "REFUNDED"
       ? (d.refund_mode === "CREDIT" ? `${rupees(refund)} taken off the amount due` : `refunded ${rupees(refund)} (${MODE_WORD[d.refund_mode ?? "CASH"]})`)
-      : d.resolution === "REPLACED" ? `replaced with ${ret.replacement?.sku ?? d.replacementSku}`
+      : d.resolution === "REPLACED"
+        ? `replaced with ${ret.replacement?.sku ?? d.replacementSku}, added to ${invoiceNo} at no charge, ${given.charAt(0).toLowerCase()}${given.slice(1)}`
       : "kept as damaged stock";
     auth.log({
       action: "return.create",

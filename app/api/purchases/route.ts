@@ -14,6 +14,7 @@ import { withAuth, type AuthContext } from "@/lib/require-auth";
 import { MODE_WORD, rupees } from "@/lib/money";
 import { normalizeSerial } from "@/lib/item-text";
 import { assertSerialsFree, quantityItemSerialError } from "@/lib/serials";
+import { findOrCreateCustomer } from "@/lib/customers";
 
 const text = z.string().trim().optional().transform(v => v || undefined);
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional();
@@ -125,10 +126,7 @@ async function handlePOST(req: NextRequest, _ctx: unknown, auth: AuthContext) {
     const result = await withUniqueRetry(() => db.$transaction(async tx => {
       let boughtFromId: string | undefined;
       if (p.kind === "BUYBACK") {
-        const phone = p.seller.phone;
-        let customer = phone ? await tx.customer.findFirst({ where: { phone } }) : null;
-        if (!customer) customer = await tx.customer.create({ data: { name: p.seller.name, phone } });
-        boughtFromId = customer.id;
+        boughtFromId = (await findOrCreateCustomer(tx, p.seller.name, p.seller.phone)).id;
       }
 
       const purchase = await tx.bulkPurchase.create({

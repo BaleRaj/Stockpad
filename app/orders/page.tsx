@@ -12,6 +12,7 @@ import { useApi } from "@/components/useApi";
 import { localDateString } from "@/lib/dates";
 import { MODE_LABEL } from "@/lib/money";
 import { useAccess } from "@/components/useAccess";
+import { firstReturnableLine } from "@/lib/replacements";
 
 type Money = { total: number; paid: number; refunds: number; creditNotes: number; balance: number; status: "PAID" | "PARTIAL" | "DUE" };
 type Order = {
@@ -19,15 +20,25 @@ type Order = {
   is_gst: boolean; buyer_gst: string | null; gst_amount: string | null; due_date: string | null; notes: string | null;
   customer: { name: string; phone: string | null };
   company: { name: string } | null;
-  order_items: { id: string; quantity: number; unit_price: string; discount: string; line_total: string; item: { sku: string; brand: string; model_name: string } }[];
+  order_items: {
+    id: string; itemId: string; quantity: number; unit_price: string; discount: string; line_total: string; fromReturnId: string | null; // set on a replacement unit's line
+    item: { sku: string; brand: string; model_name: string };
+  }[];
   payments: { id: string; amount: string; mode: string; reference: string | null; note: string | null; date: string }[];
   returns: { id: string; createdAt: string; reason: string; resolution: string; refund_amount: string | null; refund_mode: string | null;
-    items: { quantity: number; item: { sku: string; brand: string; model_name: string } }[]; replacement: { sku: string } | null }[];
+    items: { itemId: string; quantity: number; item: { sku: string; brand: string; model_name: string } }[]; replacement: { sku: string } | null }[];
   booking: { id: string; booking_no: string } | null;
   money: Money; profit: number; subtotal: number;
 };
 
 type View = "all" | "due" | "paid";
+
+/** Returns, opened on the first unit the customer can still return from this bill (after a
+ *  replacement, the replacement rather than the unit it replaced). Null when everything came back. */
+function returnHref(o: Order): string | null {
+  const li = firstReturnableLine(o);
+  return li ? `/returns?invoice=${encodeURIComponent(o.invoice_no)}&sku=${encodeURIComponent(li.item.sku)}` : null;
+}
 
 const RESOLUTION: Record<string, string> = { REPLACED: "Replaced", REFUNDED: "Refunded", DAMAGED: "Damaged, refunded" };
 
@@ -156,7 +167,7 @@ function Orders() {
                         <div className="text-[12px] text-muted">{[o.company?.name, o.customer.phone].filter(Boolean).join(", ")}</div>
                       </td>
                       <td className="max-w-[240px] truncate text-ink-soft">
-                        {o.order_items.map(li => `${li.item.brand} ${li.item.model_name}${li.quantity > 1 ? ` ×${li.quantity}` : ""}`).join(", ")}
+                        {o.order_items.map(li => `${li.item.brand} ${li.item.model_name}${li.quantity > 1 ? ` ×${li.quantity}` : ""}${li.fromReturnId ? " (replacement)" : ""}`).join(", ")}
                       </td>
                       <td className="r num font-semibold">{rs(o.money.total)}</td>
                       <td className="r num text-ink-soft">{rs(o.money.paid)}</td>
@@ -181,7 +192,7 @@ function Orders() {
                                   {o.order_items.map(li => (
                                     <tr key={li.id}>
                                       <td><SkuTag sku={li.item.sku} /></td>
-                                      <td>{li.item.brand} {li.item.model_name}</td>
+                                      <td>{li.item.brand} {li.item.model_name}{li.fromReturnId && <span className="text-muted"> (replacement)</span>}</td>
                                       <td className="r num">{li.quantity}</td>
                                       <td className="r num">{rs(li.unit_price)}</td>
                                       <td className="r num text-muted">{Number(li.discount) ? rs(li.discount) : "—"}</td>
@@ -234,7 +245,7 @@ function Orders() {
                               <div className="flex flex-wrap gap-2 pt-1">
                                 <a className="btn btn-outline btn-sm" href={`/api/orders/${o.id}/invoice`} target="_blank" rel="noreferrer"><IconPrinter size={15} /> Invoice</a>
                                 {o.money.balance > 0 && reminderLink(o) && <a className="btn btn-outline btn-sm" href={reminderLink(o)!} target="_blank" rel="noreferrer">Send reminder on WhatsApp</a>}
-                                {access.can("returns") && <Link className="btn btn-outline btn-sm" href={`/returns?invoice=${encodeURIComponent(o.invoice_no)}&sku=${encodeURIComponent(o.order_items[0]?.item.sku ?? "")}`}>Return an item</Link>}
+                                {access.can("returns") && returnHref(o) && <Link className="btn btn-outline btn-sm" href={returnHref(o)!}>Return an item</Link>}
                               </div>
                             </div>
                           </div>

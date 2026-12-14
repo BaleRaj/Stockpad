@@ -34,6 +34,9 @@ Windows PC, with phones on the shop Wi-Fi able to use it too.
 - Cash, UPI, bank and credit sales; part payment now, the rest later, with due dates and WhatsApp reminders
 - Advance bookings: take an advance, hold a unit, deliver it later through the sale screen
 - Returns with refund, replacement or "faulty" outcome; refunds in cash or adjusted against dues
+- A replacement unit goes on the original bill at no charge, with its own serial number and
+  warranty (by default the rest of the original warranty). The bill lists it under Replacements,
+  and it can be returned or replaced again like any unit sold
 - Returns check the serial number on the machine against the bill. A mismatch is refused unless
   the owner or a manager writes why it is accepted, which goes into the activity log. The return
   screen shows in red when the warranty has ended
@@ -97,7 +100,7 @@ The client's database was set up with hand-run SQL files, so upgrades are SQL fi
 
 `migration_v3.sql` adds the new categories (desktop, monitor), bookings, payments,
 supplier payments, expense fields, settings, user logins, the activity log, serial numbers and
-warranty on bills. It also records each existing cash / GPay sale as a payment so old bills show
+warranty on bills, and replacement units on bills. It also records each existing cash / GPay sale as a payment so old bills show
 as paid, and tidies existing serial numbers (spaces removed, upper case).
 
 Existing stock keeps working. A laptop, desktop, monitor or server bought before this upgrade with
@@ -232,11 +235,14 @@ How money is counted, in one place: every rupee received is a `Payment` row (at 
 later credit collections, booking advances); every rupee paid to a supplier after a
 credit purchase is a `SupplierPayment`. A bill's balance is total − payments − refunds
 adjusted against dues. Day closing is, per mode: received − expenses − purchases paid −
-supplier payments − staff advances − refunds.
+supplier payments − staff advances − refunds. Profit is counted before GST, so a refund on a
+GST bill takes only its value before GST off profit. A sale or buyback reuses a customer only
+when both the phone number and the name match (capitals and spaces aside), so a bill always
+carries the name typed at the counter.
 
 ### Testing
 
-Unit tests need no server: `npm run test:unit` (35 tests).
+Unit tests need no server: `npm run test:unit` (50 tests).
 
 Four more suites run against a real StockPad server. **Only use a throwaway database**: the
 tests create bills, purchases, staff and logins, and the first one refuses to run if the
@@ -256,8 +262,8 @@ database already has any bills or stock.
 3. In a second window, with `TEST_DATABASE_URL` set to the same test database and `PSQL` to
    psql.exe if it is not on PATH:
    ```
-   npm run test:e2e        # 165 checks: sales, GST, credit, bookings, returns, stock, salary, exports,
-                           #   serial numbers, warranty, the bill, labels
+   npm run test:e2e        # 202 checks: sales, GST, credit, bookings, returns, stock, salary, exports,
+                           #   serial numbers, warranty, the bill, replacements, labels
    npm run test:users      # 121 checks: logins, roles, hidden costs, activity log, login pauses
    npm run test:browser    # 44 checks in headless Edge: every page under the security policy, a staff login
    npm run test:security   # 49 checks: headers, CSRF, input limits, CSV, invoice, login limits

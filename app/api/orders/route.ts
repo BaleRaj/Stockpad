@@ -15,6 +15,7 @@ import { skuList } from "@/lib/activity";
 import { getSettings } from "@/lib/settings";
 import { WARRANTY_CODES, itemDetails, normalizeSerial, serialRequired, warrantyUntil } from "@/lib/item-text";
 import { assertSerialsFree } from "@/lib/serials";
+import { findOrCreateCustomer } from "@/lib/customers";
 
 const text = z.string().trim().optional().transform(v => v || undefined);
 
@@ -138,8 +139,7 @@ async function handlePOST(req: NextRequest, _ctx: unknown, auth: AuthContext) {
         }
       }
 
-      let customer = d.customer.phone ? await tx.customer.findFirst({ where: { phone: d.customer.phone } }) : null;
-      if (!customer) customer = await tx.customer.create({ data: { name: d.customer.name, phone: d.customer.phone } });
+      const customer = await findOrCreateCustomer(tx, d.customer.name, d.customer.phone);
 
       const created = await tx.order.create({
         data: {

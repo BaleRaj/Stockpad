@@ -51,7 +51,7 @@ async function handleGET(_: NextRequest, { params }: { params: Promise<{ id: str
     include: {
       bulk_purchase: { include: { supplier: true, company: true } },
       bought_from:   true,
-      order_items:   { include: { order: { include: { customer: true } } } },
+      order_items:   { include: { order: { include: { customer: true } }, fromReturn: { select: { createdAt: true } } } },
       damage_logs:   { orderBy: { createdAt: "desc" } },
       return_items:  { include: { return: true } },
     },

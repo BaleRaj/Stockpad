@@ -8,7 +8,8 @@ import { api, errorText } from "@/lib/api-client";
 import { useApi } from "@/components/useApi";
 import { CATEGORY_LABEL } from "@/lib/catalog";
 import { MODE_LABEL } from "@/lib/money";
-import { normalizeSerial, shortDate, type WarrantyState } from "@/lib/item-text";
+import { WARRANTY_OPTIONS, normalizeSerial, shortDate, type WarrantyState } from "@/lib/item-text";
+import { IconPrinter } from "@/components/icons";
 
 type Item = { id: string; sku: string; brand: string; model_name: string; category: string; stock_type: string; grade: string | null; status: string; quantity: number; cost_price: string; selling_price: string };
 type Warranty = { period: string | null; until: string | null; text: string; state: WarrantyState };
@@ -27,6 +28,12 @@ type Resolution = "REPLACED" | "REFUNDED" | "DAMAGED";
 type RefundMode = "CASH" | "GPAY" | "BANK" | "CREDIT";
 
 const RES_LABEL: Record<string, string> = { REPLACED: "Replaced", REFUNDED: "Refunded", DAMAGED: "Faulty, refunded" };
+
+/** The end date a replacement can keep: the bill's warranty end date, unless it was sold with none. */
+const carriedEnd = (b: Bill) => (b.warranty?.until && b.warranty.period !== "NONE" ? b.warranty.until : null);
+/** The replacement's warranty unless the counter picks another: the rest of the original warranty,
+ *  No warranty when the unit was sold with none, else "" (the Settings default for its category). */
+const replacementDefault = (b: Bill) => (carriedEnd(b) ? "REST" : b.warranty?.period === "NONE" ? "NONE" : "");
 
 export default function ReturnsPage() {
   const [tab, setTab] = useState<Tab>("return");
@@ -59,6 +66,8 @@ function ReturnTab({ onDone }: { onDone: () => void }) {
   const [mode, setMode] = useState<RefundMode>("CASH");
   const [replacementSku, setReplacementSku] = useState("");
   const [replacementSerial, setReplacementSerial] = useState("");
+  const [replacementWarranty, setReplacementWarranty] = useState(""); // "" = the Settings default
+  const [swapped, setSwapped] = useState<{ text: string; orderId: string } | null>(null); // last replacement, to print its bill
   const [serial, setSerial] = useState(""); // read off the machine brought back
   const [serialNote, setSerialNote] = useState("");
   const [notes, setNotes] = useState("");
@@ -66,6 +75,7 @@ function ReturnTab({ onDone }: { onDone: () => void }) {
 
   const pickBill = useCallback((b: Bill) => {
     setBill(b); setQty("1"); setRefund(String(b.paidPerUnit)); setMode("CASH"); setSerial(""); setSerialNote("");
+    setReplacementWarranty(replacementDefault(b));
   }, []);
 
   // Is this the unit that was sold on the bill?
@@ -84,7 +94,7 @@ function ReturnTab({ onDone }: { onDone: () => void }) {
   function lookup(code: string) {
     const s = code.trim().toUpperCase();
     if (!s) return;
-    setFound(null); setBill(null);
+    setFound(null); setBill(null); setSwapped(null);
     fetchItem(s);
   }
 
@@ -112,14 +122,21 @@ function ReturnTab({ onDone }: { onDone: () => void }) {
       await api("/api/returns", {
         body: {
           orderId: bill.orderId, reason, resolution, items: [{ itemId: found.item.id, quantity: n, serial: bill.needsSerial ? serial : undefined }],
-          ...(resolution === "REPLACED" ? { replacementSku, replacementSerial: replacementSerial.trim() || undefined } : { refund_amount: amount, refund_mode: mode }),
+          ...(resolution === "REPLACED"
+            ? { replacementSku, replacementSerial: replacementSerial.trim() || undefined, replacementWarranty: replacementWarranty || undefined }
+            : { refund_amount: amount, refund_mode: mode }),
           serial_note: needsReason ? serialNote : undefined,
           notes,
         },
       });
-      toast(resolution === "REPLACED" ? `${found.item.sku} swapped for ${replacementSku.toUpperCase()}` : `Return saved. ${rs(amount)} ${mode === "CREDIT" ? "adjusted against dues" : "refunded"}.`);
       setFound(null); setBill(null); setSku(""); setReason(""); setNotes(""); setReplacementSku(""); setReplacementSerial(""); setResolution("REFUNDED");
-      onDone();
+      if (resolution === "REPLACED") {
+        // Stay here so the bill, which now lists the replacement, can be printed for the customer.
+        setSwapped({ text: `${found.item.sku} swapped for ${replacementSku.trim().toUpperCase()}. The replacement is on ${bill.invoice_no}.`, orderId: bill.orderId });
+      } else {
+        toast(`Return saved. ${rs(amount)} ${mode === "CREDIT" ? "adjusted against dues" : "refunded"}.`);
+        onDone();
+      }
     } catch (e) { toast(errorText(e), "error"); }
     setBusy(false);
   }
@@ -127,6 +144,12 @@ function ReturnTab({ onDone }: { onDone: () => void }) {
   return (
     <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_380px]">
       <div className="space-y-5">
+        {swapped && (
+          <div role="status" className="flex flex-wrap items-center justify-between gap-3 rounded-[8px] bg-leaf-tint px-4 py-3">
+            <p className="text-[13.5px] font-semibold text-leaf-dark">{swapped.text}</p>
+            <a className="btn btn-dark btn-sm" href={`/api/orders/${swapped.orderId}/invoice`} target="_blank" rel="noreferrer"><IconPrinter size={15} /> Print bill</a>
+          </div>
+        )}
         <Panel>
           <label className="label" htmlFor="ret-sku">Scan or type the SKU of the item coming back</label>
           <input id="ret-sku" className="scan" value={sku} autoFocus placeholder="ITEM-0001"
@@ -207,7 +230,7 @@ function ReturnTab({ onDone }: { onDone: () => void }) {
               </Field>
               <p className="text-[12.5px] text-muted">
                 {resolution === "REFUNDED" && (found?.item.stock_type === "BULK_QTY" ? "The units go back into stock." : "The item is kept aside as Returned. Check it, then restore it to stock from Damaged & repair.")}
-                {resolution === "REPLACED" && "The returned item goes back into stock and the replacement is marked sold on the same bill."}
+                {resolution === "REPLACED" && "The returned item goes back into stock. The replacement is added to the same bill at no charge, with its own serial number and warranty."}
                 {resolution === "DAMAGED" && "The item is faulty: it moves to damaged stock and the customer is refunded."}
               </p>
               {resolution === "REPLACED" ? (
@@ -215,6 +238,14 @@ function ReturnTab({ onDone }: { onDone: () => void }) {
                   <Field label="Replacement SKU" required><input className="input num uppercase" value={replacementSku} onChange={e => setReplacementSku(e.target.value)} placeholder="ITEM-0002" /></Field>
                   <Field label="Replacement's serial number" hint="Only if the replacement has no serial number recorded yet.">
                     <input className="input num uppercase" value={replacementSerial} onChange={e => setReplacementSerial(e.target.value)} />
+                  </Field>
+                  <Field label="Warranty on the replacement">
+                    <select className="input" value={replacementWarranty} onChange={e => setReplacementWarranty(e.target.value)}>
+                      {carriedEnd(bill)
+                        ? <option value="REST">Rest of the original warranty ({bill.warranty?.state.kind === "ended" ? "ended" : "until"} {shortDate(carriedEnd(bill)!)})</option>
+                        : bill.warranty?.period !== "NONE" && <option value="">Settings default for its category</option>}
+                      {WARRANTY_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.value === "NONE" ? "No warranty" : `${o.label} from today`}</option>)}
+                    </select>
                   </Field>
                 </>
               ) : <>

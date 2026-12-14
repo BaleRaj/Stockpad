@@ -300,7 +300,10 @@ export default function Inventory() {
 // ── Item history: where it came from and everything that happened to it ──
 
 type History = Item & {
-  order_items: { id: string; quantity: number; line_total: string; order: { id: string; invoice_no: string; createdAt: string; customer: { name: string; phone: string | null } } }[];
+  order_items: {
+    id: string; quantity: number; line_total: string; fromReturn: { createdAt: string } | null;
+    order: { id: string; invoice_no: string; createdAt: string; customer: { name: string; phone: string | null } };
+  }[];
   damage_logs: { id: string; quantity: number; reason: string; disposition: string; resolved_at: string | null; createdAt: string }[];
   return_items: { id: string; quantity: number; return: { createdAt: string; resolution: string; reason: string } }[];
 };
@@ -317,12 +320,22 @@ function ItemHistory({ id, seeCost }: { id: string; seeCost: boolean }) {
       title: h.bought_from ? <>Bought back from {h.bought_from.name}</> : bp ? <>Purchased from {bp.company?.name ?? bp.supplier_name ?? bp.supplier?.name ?? "supplier"}</> : "Added to stock",
       detail: <>{seeCost && <>Cost <span className="num">{rs(Number(h.cost_price))}</span></>}{h.bought_from?.phone ? `${seeCost ? ", s" : "S"}eller phone ${h.bought_from.phone}` : ""}</>,
     },
-    ...h.order_items.map(li => ({
-      at: li.order.createdAt,
-      title: <>Sold on <a className="num text-leaf underline" href={`/api/orders/${li.order.id}/invoice`} target="_blank" rel="noreferrer">{li.order.invoice_no}</a> to {li.order.customer.name}</>,
-      detail: <>{li.quantity > 1 ? `${li.quantity} units, ` : ""}<span className="num">{rs(li.line_total)}</span>{li.order.customer.phone ? `, ${li.order.customer.phone}` : ""}</>,
-      tone: "text-leaf",
-    })),
+    ...h.order_items.map(li => {
+      const bill = <a className="num text-leaf underline" href={`/api/orders/${li.order.id}/invoice`} target="_blank" rel="noreferrer">{li.order.invoice_no}</a>;
+      return {
+        // A replacement unit is added to the original bill on the day it was given
+        at: li.fromReturn?.createdAt ?? li.order.createdAt,
+        title: li.fromReturn
+          ? <>Given as a replacement on {bill} to {li.order.customer.name}</>
+          : <>Sold on {bill} to {li.order.customer.name}</>,
+        detail: <>
+          {li.quantity > 1 ? `${li.quantity} units, ` : ""}
+          {li.fromReturn ? (li.quantity > 1 ? "no charge" : "No charge") : <span className="num">{rs(li.line_total)}</span>}
+          {li.order.customer.phone ? `, ${li.order.customer.phone}` : ""}
+        </>,
+        tone: "text-leaf",
+      };
+    }),
     ...h.return_items.map(r => ({
       at: r.return.createdAt,
       title: RESOLUTION[r.return.resolution] ?? "Returned",
