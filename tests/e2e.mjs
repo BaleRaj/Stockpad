@@ -550,6 +550,171 @@ let swA, swB, swC, swD, warrantyOrder, noneOrder, oldOrder;
   check("with a reason it is accepted and the serial recorded", odOk.status === 201 && (await req(`/api/items/${swD.id}`)).data.serial_number === "SW-D004", odOk.data);
 }
 
+// ── Replacements go on the bill ──
+// A replacement unit is added to the original bill as a no-charge line with its own serial and warranty.
+{
+  const lookup = async (sku) => (await req(`/api/returns?sku=${sku}`)).data?.bills ?? [];
+  const logged = async (...texts) => ((await req("/api/activity?limit=200")).data?.entries ?? [])
+    .some(e => e.action === "return.create" && texts.every(t => e.summary.includes(t)));
+  const unit = (serial, cost) => ({ category: "LAPTOP", stock_type: "INDIVIDUAL", brand: "HP", model_name: "EliteBook 840 G5", processor: "i5-8350U",
+    ram_size: "8GB", storage: "256GB SSD", grade: "A", quantity: 1, serial_numbers: [serial], cost_price: cost, selling_price: 20000 });
+  const company = (await req("/api/companies", { body: { name: "Replacement Buyers", short_name: "RPB", type: "BUYER", location: "Mumbai" } })).data;
+  const p = await req("/api/purchases", { body: { kind: "BULK", supplier_name: "Replacement Test", payment_type: "CASH", lines: [
+    unit("REP-A1", 12000), unit("REP-B1", 15000), unit("REP-C1", 9000), unit("REP-D1", 9000), unit("REP-E1", 9500),
+    { category: "COMPONENT", stock_type: "BULK_QTY", brand: "Kingston", model_name: "8GB DDR4", quantity: 10, cost_price: 1000, selling_price: 1500 },
+    { category: "COMPONENT", stock_type: "BULK_QTY", brand: "Crucial", model_name: "8GB DDR4", quantity: 10, cost_price: 1100, selling_price: 1500 },
+  ] } });
+  const items = p.data?.items ?? [];
+  const [A, B, C, D, E] = ["REP-A1", "REP-B1", "REP-C1", "REP-D1", "REP-E1"].map(s => items.find(i => i.serial_number === s));
+  const kingston = items.find(i => i.brand === "Kingston"), crucial = items.find(i => i.brand === "Crucial");
+  check("replacement test stock bought", p.status === 201 && company?.id && A && B && C && D && E && kingston && crucial, p.data);
+
+  const ordersBefore = (await req("/api/dashboard")).data?.today?.orders;
+  const profitToday = async () => (await req(`/api/summary?date=${today}`)).data?.profit?.sales;
+  const profitBefore = await profitToday();
+  const sale = await req("/api/orders", { body: {
+    customer: { name: "Replacement Buyers", phone: "9812312312" }, companyId: company.id, payment_type: "CREDIT", is_gst: true,
+    lines: [{ itemId: A.id, quantity: 1, unit_price: 20000, warranty: "3M" }, { itemId: kingston.id, quantity: 2, unit_price: 1500 }],
+  } });
+  const rOrder = sale.data;
+  check("replacement test bill: a GST credit sale of 27140", sale.status === 201 && n(rOrder.total) === 27140 && rOrder.money?.balance === 27140, sale.data);
+  const billOf = async (o) => (await req(`/api/orders?q=${o.invoice_no}`)).data?.find?.(x => x.id === o.id);
+  const lineOf = (bill, item) => bill?.order_items?.find(li => li.itemId === item.id);
+
+  // A is replaced with B. No warranty is chosen, so B keeps the rest of A's.
+  const r1 = await req("/api/returns", { body: { orderId: rOrder.id, reason: "Battery not charging", resolution: "REPLACED",
+    items: [{ itemId: A.id, quantity: 1, serial: "REP-A1" }], replacementSku: B.sku } });
+  const b1 = await billOf(rOrder);
+  const lineB = lineOf(b1, B);
+  check("the replacement goes on the bill as a no-charge line",
+    r1.status === 201 && lineB && n(lineB.unit_price) === 0 && n(lineB.discount) === 0 && n(lineB.line_total) === 0 && lineB.fromReturnId === r1.data.id
+    && lineB.serial_number === "REP-B1" && lineB.item_details?.model_name === "EliteBook 840 G5", [r1.status, r1.data?.error, lineB]);
+  check("by default the replacement keeps the rest of the original warranty",
+    lineB?.warranty_period === "REST" && lineB.warranty_until?.slice(0, 10) === warrantyUntil(today, "3M"), [lineB?.warranty_period, lineB?.warranty_until]);
+  check("the bill's total and balance don't change", n(b1?.total) === 27140 && b1?.money?.balance === 27140, b1?.money);
+  const lb = (await lookup(B.sku))[0];
+  check("the replacement can be found for a return on the same bill",
+    lb?.orderId === rOrder.id && lb.returnable === 1 && lb.serial === "REP-B1" && lb.needsSerial === true && lb.paidPerUnit === 23600
+    && lb.warranty?.text === `Warranty until ${shortDate(warrantyUntil(today, "3M"))} (rest of the original warranty)` && lb.warranty.state?.kind === "active", lb);
+  check("the replaced unit can't be returned again on that bill", (await lookup(A.sku)).length === 0);
+  check("a replacement is not a new bill", (await req("/api/dashboard")).data?.today?.orders === ordersBefore + 1);
+  check("the bill's profit counts the replacement's cost once", b1?.profit === 6000, b1?.profit);
+  const profitAfter = await profitToday();
+  check("the day closing counts the replacement's cost once", Math.round((profitAfter - profitBefore) * 100) / 100 === 6000, [profitBefore, profitAfter]);
+
+  // B is replaced with C, with a fresh 6-month warranty chosen.
+  const r2 = await req("/api/returns", { body: { orderId: rOrder.id, reason: "Screen flicker", resolution: "REPLACED",
+    items: [{ itemId: B.id, quantity: 1, serial: "REP-B1" }], replacementSku: C.sku, replacementWarranty: "6M" } });
+  const lineC = lineOf(await billOf(rOrder), C);
+  check("a replacement can itself be replaced, with a fresh warranty",
+    r2.status === 201 && lineC?.fromReturnId === r2.data?.id && lineC.warranty_period === "6M" && lineC.warranty_until?.slice(0, 10) === warrantyUntil(today, "6M"),
+    [r2.status, r2.data?.error, lineC]);
+  const lc = (await lookup(C.sku))[0];
+  check("the second replacement is valued at what was paid for the first unit", lc?.orderId === rOrder.id && lc.returnable === 1 && lc.paidPerUnit === 23600, lc);
+  check("the first replacement can't be returned again", (await lookup(B.sku)).length === 0);
+
+  // Quantity items: 2 Kingston are replaced with 2 Crucial.
+  const r3 = await req("/api/returns", { body: { orderId: rOrder.id, reason: "Not detected", resolution: "REPLACED",
+    items: [{ itemId: kingston.id, quantity: 2 }], replacementSku: crucial.sku } });
+  const lineQ = lineOf(await billOf(rOrder), crucial);
+  check("a quantity replacement takes the returned quantity and no serial",
+    r3.status === 201 && lineQ?.quantity === 2 && lineQ.serial_number === null && lineQ.warranty_period === "REST"
+    && lineQ.warranty_until?.slice(0, 10) === warrantyUntil(today, "7D"), [r3.status, r3.data?.error, lineQ]);
+  const lq = (await lookup(crucial.sku))[0];
+  check("the quantity replacement can be returned at the price paid", lq?.orderId === rOrder.id && lq.returnable === 2 && lq.paidPerUnit === 1770, lq);
+
+  // Refunding a replacement on a credit bill takes it off what the customer owes.
+  const r4 = await req("/api/returns", { body: { orderId: rOrder.id, reason: "Changed mind", resolution: "REFUNDED",
+    items: [{ itemId: C.id, quantity: 1, serial: "REP-C1" }], refund_amount: 23600, refund_mode: "CREDIT" } });
+  check("refunding a replacement as credit lowers the bill's balance", r4.status === 201 && (await billOf(rOrder))?.money?.balance === 3540, [r4.status, r4.data?.error]);
+
+  // A bill line with no warranty recorded, like a bill made before warranties were kept.
+  const dSale = await req("/api/orders", { body: { customer: { name: "Old Bill Customer" }, payment_type: "CASH", lines: [{ itemId: D.id, quantity: 1, unit_price: 11000, warranty: "3M" }] } });
+  const dOrder = dSale.data;
+  execFileSync(PSQL, [TEST_DB, "-q", "-c", `UPDATE "OrderItem" SET warranty_period=NULL, warranty_until=NULL WHERE "orderId"='${dOrder?.id}'`]);
+  const replaceD = (extra) => req("/api/returns", { body: { orderId: dOrder.id, reason: "Hinge broken", resolution: "REPLACED",
+    items: [{ itemId: D.id, quantity: 1, serial: "REP-D1" }], replacementSku: E.sku, ...extra } });
+  const rest = await replaceD({ replacementWarranty: "REST" });
+  check("the rest of the warranty can't be chosen when the bill has none", rest.status === 400 && /no warranty to carry over/.test(rest.data?.error ?? ""), rest.data);
+  await req("/api/settings", { method: "PUT", body: { ...settingsBody, warranty_defaults: { COMPONENT: "7D" } } });
+  const noDefault = await replaceD({});
+  check("with no warranty on the bill and no default, the counter must choose", noDefault.status === 400 && noDefault.data?.error === "Choose the warranty for the replacement", noDefault.data);
+  await req("/api/settings", { method: "PUT", body: { ...settingsBody, warranty_defaults: allWarranties } });
+  const withDefault = await replaceD({});
+  const lineE = lineOf(await billOf(dOrder), E);
+  check("with no warranty on the bill, the replacement gets the default for its category",
+    withDefault.status === 201 && lineE?.warranty_period === "3M" && lineE.warranty_until?.slice(0, 10) === warrantyUntil(today, "3M"), [withDefault.status, withDefault.data?.error, lineE]);
+
+  check("the activity log says the replacement was added to the bill", await logged(`added to ${rOrder.invoice_no} at no charge`, "rest of the original warranty"));
+
+  // The printed bill keeps its items and totals as issued and lists the replacements below them.
+  const inv = (await req(`/api/orders/${rOrder.id}/invoice`, { raw: true })).text;
+  const itemsTable = inv.match(/<table class="items">[\s\S]*?<\/table>/)?.[0] ?? "";
+  check("the bill's item table shows only what was sold",
+    itemsTable.includes(A.sku) && itemsTable.includes(kingston.sku) && ![B, C, crucial].some(i => itemsTable.includes(i.sku)), itemsTable.length);
+  check("the bill lists each replacement with its serial and warranty",
+    inv.includes("Replacements") && inv.includes("S/N REP-B1") && inv.includes(`replaces ${A.sku}`) && inv.includes("(rest of the original warranty)")
+    && inv.includes("No charge") && inv.includes("Warranty 6 months, until"));
+  check("the bill's total is unchanged", inv.includes("₹27,140.00"));
+
+  // Reports: the replacements are not sales.
+  const an = (await req(`/api/analysis?companyId=${company.id}`)).data?.find?.(x => x.company.id === company.id);
+  check("units sold to a company don't count replacements", an?.sales?.items === 3, an?.sales);
+  const salesRow = (await req("/api/export/sales", { raw: true })).text.split("\n").find(l => l.includes(rOrder.invoice_no));
+  check("the sales export marks replacement items", salesRow?.includes(`(${B.sku}) x1 (replacement)`), salesRow);
+  const gstRows = (await req("/api/export/gst", { raw: true })).text.split("\n").filter(l => l.includes(rOrder.invoice_no));
+  check("the GST export leaves replacements out", gstRows.length === 2, gstRows);
+
+  // The unit's history says when, and on which bill, it was given as a replacement.
+  const hist = (await req(`/api/items/${B.id}`)).data;
+  check("a unit's history shows it was given as a replacement",
+    typeof hist?.order_items?.[0]?.fromReturn?.createdAt === "string" && hist.order_items[0].order?.invoice_no === rOrder.invoice_no, hist?.order_items);
+}
+
+// ── Refunds on GST bills, and the name on a bill ──
+{
+  const p = await req("/api/purchases", { body: { kind: "BULK", supplier_name: "Fix Test", payment_type: "CASH", lines: [
+    { category: "COMPONENT", stock_type: "BULK_QTY", brand: "Samsung", model_name: "4GB DDR4", quantity: 10, cost_price: 500, selling_price: 1000 },
+  ] } });
+  const stick = p.data?.items?.[0];
+  check("fix test stock bought", p.status === 201 && stick?.id, p.data);
+
+  // The GST on a refunded bill was never the shop's money, so a bill refunded in full made no profit.
+  const dayProfit = async () => (await req(`/api/summary?date=${today}`)).data?.profit?.sales;
+  const before = await dayProfit();
+  const sale = await req("/api/orders", { body: { customer: { name: "Refund Test" }, payment_type: "CASH", is_gst: true,
+    lines: [{ itemId: stick.id, quantity: 2, unit_price: 1000 }] } });
+  check("refund test: a GST cash sale of 2360", sale.status === 201 && n(sale.data?.total) === 2360, sale.data);
+  const ref = await req("/api/returns", { body: { orderId: sale.data.id, reason: "Not compatible", resolution: "REFUNDED",
+    items: [{ itemId: stick.id, quantity: 2 }], refund_amount: 2360, refund_mode: "CASH" } });
+  check("refund test: the whole bill refunded", ref.status === 201, ref.data);
+  const bill = (await req(`/api/orders?q=${sale.data.invoice_no}`)).data?.find?.(x => x.id === sale.data.id);
+  check("a GST bill refunded in full shows no profit", bill?.profit === 0, bill?.profit);
+  const after = await dayProfit();
+  check("a GST sale refunded in full the same day leaves the day's profit unchanged", Math.round((after - before) * 100) / 100 === 0, [before, after]);
+  const refunds = (await req(`/api/summary?date=${today}`)).data?.refunds;
+  check("the refund still counts in full as money paid out", refunds?.some(r => r.invoice_no === sale.data.invoice_no && r.amount === 2360), refunds);
+
+  // A bill carries the name typed at the sale, even when the phone number is already a customer's.
+  const sell = name => req("/api/orders", { body: { customer: { name, phone: "9800000001" }, payment_type: "CASH",
+    lines: [{ itemId: stick.id, quantity: 1, unit_price: 1000 }] } });
+  const s1 = await sell("Mohan Lal");
+  const s2 = await sell("Rahul Lal");
+  check("a bill carries the name typed, even on a known phone number",
+    s1.status === 201 && s2.status === 201 && s2.data?.customer?.name === "Rahul Lal" && s2.data.customerId !== s1.data.customerId,
+    [s1.data?.customer, s2.data?.customer]);
+  const inv = (await req(`/api/orders/${s2.data?.id}/invoice`, { raw: true })).text;
+  check("the printed bill shows the name typed", inv.includes("Rahul Lal") && !inv.includes("Mohan Lal"));
+  const s3 = await sell("  mohan   LAL ");
+  check("the same name and phone, typed differently, stays one customer",
+    s3.status === 201 && s3.data?.customerId === s1.data?.customerId, [s1.data?.customerId, s3.data?.customerId]);
+  const bb = await req("/api/purchases", { body: { kind: "BUYBACK", seller: { name: "Ravi Lal", phone: "9800000001" }, payment_type: "CASH",
+    item: { category: "LAPTOP", stock_type: "INDIVIDUAL", brand: "Lenovo", model_name: "ThinkPad T480", grade: "B", cost_price: 8000, selling_price: 12000 } } });
+  const bbItem = (await req(`/api/items?sku=${bb.data?.items?.[0]?.sku}`)).data?.[0];
+  check("a buyback records the seller's name as typed, even on a known phone number",
+    bb.status === 201 && bbItem?.bought_from?.name === "Ravi Lal", bbItem?.bought_from);
+}
+
 // ── Labels ──
 {
   const r = await req("/api/barcode/ITEM-0104", { raw: true });

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   normalizeSerial, serialRequired, itemDetails, configText,
-  WARRANTY_OPTIONS, isWarrantyCode, warrantyUntil, shortDate, warrantyText, warrantyState,
+  WARRANTY_OPTIONS, isWarrantyCode, warrantyUntil, shortDate, warrantyText, warrantyState, REST_OF_ORIGINAL,
 } from "../../lib/item-text.ts";
 
 test("serial numbers lose spaces and become upper case; blank means none", () => {
@@ -93,4 +93,11 @@ test("warranty state on a given day", () => {
   assert.deepEqual(warrantyState("3M", "2027-03-13", "2027-03-14"), { kind: "ended", until: "2027-03-13", daysAgo: 1 });
   assert.deepEqual(warrantyState("NONE", null, "2026-12-14"), { kind: "none" });
   assert.deepEqual(warrantyState(null, null, "2026-12-14"), { kind: "unknown" });
+});
+
+test("a replacement can keep the rest of the original warranty", () => {
+  assert.equal(REST_OF_ORIGINAL, "REST");
+  assert.equal(isWarrantyCode("REST"), false); // never offered at a sale or in Settings
+  assert.equal(warrantyText("REST", "2027-03-14"), "Warranty until 14 Mar 2027 (rest of the original warranty)");
+  assert.deepEqual(warrantyState("REST", "2027-03-14", "2026-12-20"), { kind: "active", until: "2027-03-14", daysLeft: 84 });
 });

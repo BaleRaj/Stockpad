@@ -263,9 +263,14 @@ model OrderItem {
   warranty_period String? // NONE, 7D, 15D, 1M, 2M, 3M, 6M, 12M (lib/item-text.ts)
   warranty_until  DateTime? @db.Date // last day covered; null for no warranty
   item_details    Json? // brand, model, configuration, grade, condition (lib/item-text.ts ItemDetails)
+  // Set on a replacement unit's line: the return that gave it. Such a line is no charge (all prices 0)
+  // and its warranty_period may be "REST" (the rest of the original warranty).
+  fromReturn      Return?   @relation("ReturnReplacementLine", fields: [fromReturnId], references: [id])
+  fromReturnId    String?
 
   @@index([orderId])
   @@index([itemId])
+  @@index([fromReturnId])
 }
 
 model Invoice {
@@ -336,6 +341,7 @@ model Return {
   replacementItemId  String?
   replacement_serial String? // serial of the replacement unit when it left the shop
   serial_note        String? // why a return was accepted although its serial didn't match the bill
+  replacementLines   OrderItem[]      @relation("ReturnReplacementLine") // the replacement's line on the bill
   notes              String?
   createdAt          DateTime         @default(now())
 }

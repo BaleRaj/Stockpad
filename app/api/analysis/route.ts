@@ -7,6 +7,7 @@ import { isDateString, localDayRange } from "@/lib/dates";
 import { orderMoney, round2 } from "@/lib/money";
 import { ORDER_INCLUDE, orderProfit } from "@/lib/orders";
 import { purchaseDue } from "@/lib/purchases";
+import { isReplacementLine } from "@/lib/replacements";
 import { withAuth } from "@/lib/require-auth";
 
 async function handleGET(req: NextRequest) {
@@ -59,7 +60,8 @@ async function handleGET(req: NextRequest) {
       sales: {
         total:   totalSold,
         count:   compOrders.length,
-        items:   compOrders.reduce((a, o) => a + o.order_items.reduce((b, li) => b + li.quantity, 0), 0),
+        // Units sold: replacement units given against returns are not sales
+        items:   compOrders.reduce((a, o) => a + o.order_items.filter(li => !isReplacementLine(li)).reduce((b, li) => b + li.quantity, 0), 0),
         cash:    byType("CASH"),
         gpay:    byType("GPAY"),
         bank:    byType("BANK"),

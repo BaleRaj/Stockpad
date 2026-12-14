@@ -7,6 +7,7 @@ import { dateOnly, isDateString, localDateString, localDayRange } from "@/lib/da
 import { byMode, MONEY_MODES, orderMoney, round2 } from "@/lib/money";
 import { ORDER_INCLUDE } from "@/lib/orders";
 import { returnImpact } from "@/lib/returns";
+import { lineMargin } from "@/lib/replacements";
 import { withAuth } from "@/lib/require-auth";
 
 async function handleGET(req: NextRequest) {
@@ -27,7 +28,10 @@ async function handleGET(req: NextRequest) {
     db.workerAdvance.findMany({ where: { date: dayOnly }, include: { worker: true } }),
     db.return.findMany({
       where:   { createdAt: day },
-      include: { order: { select: { invoice_no: true, customer: { select: { name: true } } } }, items: { include: { item: true } }, replacement: true },
+      include: {
+        order: { select: { invoice_no: true, total: true, gst_amount: true, customer: { select: { name: true } } } },
+        items: { include: { item: true } }, replacement: true,
+      },
     }),
     db.worker.findMany({ where: { active: true }, orderBy: { name: "asc" } }),
     db.workerAttendance.findMany({ where: { date: dayOnly } }),
@@ -40,8 +44,8 @@ async function handleGET(req: NextRequest) {
   for (const o of orders) salesByType[o.payment_type] = round2((salesByType[o.payment_type] ?? 0) + Number(o.total));
   const salesTotal = round2(orders.reduce((a, o) => a + Number(o.total), 0));
   const gstCollected = round2(orders.reduce((a, o) => a + Number(o.gst_amount ?? 0), 0));
-  const margin = orders.reduce((a, o) => a + o.order_items.reduce(
-    (b, li) => b + Number(li.line_total) - Number(li.item.cost_price) * li.quantity, 0), 0);
+  // Replacement lines add nothing: the return that gave them counts their cost (returnProfit below).
+  const margin = orders.reduce((a, o) => a + o.order_items.reduce((b, li) => b + lineMargin(li), 0), 0);
   const creditGivenToday = round2(orders.reduce((a, o) => a + orderMoney(o).balance, 0));
 
   // ── Money in ──
@@ -60,7 +64,7 @@ async function handleGET(req: NextRequest) {
   const closing = Object.fromEntries(MONEY_MODES.map(m => [m,
     round2(received[m] - expenseOut[m] - purchaseOut[m] - advanceOut[m] - refundOut[m])])) as Record<(typeof MONEY_MODES)[number], number>;
 
-  const returnProfit = returns.reduce((a, r) => a + returnImpact(r).profit, 0);
+  const returnProfit = returns.reduce((a, r) => a + returnImpact(r, r.order).profit, 0);
   const salesProfit = round2(margin + returnProfit);
   const expenseTotal = round2(expenses.reduce((a, e) => a + Number(e.amount), 0));
 

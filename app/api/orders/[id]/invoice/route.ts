@@ -5,17 +5,36 @@ import { randomBytes } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { getSettings } from "@/lib/settings";
-import { ORDER_INCLUDE } from "@/lib/orders";
+import { ORDER_INCLUDE, type OrderFull } from "@/lib/orders";
 import { MODE_LABEL, orderMoney } from "@/lib/money";
 import { amountInWords, DEFAULT_HSN, isInterState, STATE_BY_CODE, stateCodeOf } from "@/lib/gst";
 import { withAuth } from "@/lib/require-auth";
 import { configText, warrantyText, type ItemDetails } from "@/lib/item-text";
+import { isReplacementLine } from "@/lib/replacements";
 
 const esc = (v: unknown) =>
   String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 
 const inr = (n: number) => "₹" + n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const fmtDate = (d: Date) => new Date(d).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
+
+/** What a bill line's unit is, as copied onto the line when it left the shop; bills made before that
+ *  copy existed show the unit as it is now. With `replaces`, the line is a replacement for those SKUs. */
+function describe(li: OrderFull["order_items"][number], replaces?: string) {
+  const unit = (li.item_details as ItemDetails | null) ?? li.item;
+  const serial = li.serial_number ?? li.item.serial_number;
+  const config = configText({ ...unit, specs_summary: null });
+  const warranty = warrantyText(li.warranty_period, li.warranty_until?.toISOString().slice(0, 10));
+  const name = `${unit.brand} ${unit.model_name}`;
+  const head = replaces === undefined ? name : `${li.quantity > 1 ? `${li.quantity} × ` : ""}${name} replaces ${replaces}`;
+  return `
+        <div class="item">${esc(head)}</div>
+        ${config ? `<div class="sub">${esc(config)}</div>` : ""}
+        ${unit.specs_summary ? `<div class="sub">${esc(unit.specs_summary)}</div>` : ""}
+        <div class="sub">${esc(li.item.sku)}${serial ? ` · S/N ${esc(serial)}` : ""}${unit.grade ? ` · Grade ${esc(unit.grade)}` : ""}</div>
+        ${unit.condition_notes ? `<div class="sub">Condition: ${esc(unit.condition_notes)}</div>` : ""}
+        ${warranty ? `<div class="sub warranty">${esc(warranty)}</div>` : ""}`;
+}
 
 async function handleGET(_: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
@@ -27,41 +46,42 @@ async function handleGET(_: NextRequest, { params }: { params: Promise<{ id: str
 
   const money = orderMoney(order);
   const isGst = order.is_gst;
-  const subtotal = order.order_items.reduce((a, li) => a + Number(li.line_total), 0);
+  // The items, tax and totals are the sale as issued; replacement units given later are listed below them.
+  const saleLines = order.order_items.filter(li => !isReplacementLine(li));
+  const subtotal = saleLines.reduce((a, li) => a + Number(li.line_total), 0);
   const gstAmount = Number(order.gst_amount ?? 0);
   const inter = isGst && isInterState(s.gst_number, s.state_code, order.buyer_gst);
   const buyerState = stateCodeOf(order.buyer_gst);
   const sellerState = stateCodeOf(s.gst_number) ?? s.state_code;
   const placeCode = buyerState ?? sellerState;
   const placeOfSupply = placeCode ? `${STATE_BY_CODE[placeCode] ?? ""} (${placeCode})` : s.state ?? "";
-  const anyDiscount = order.order_items.some(li => Number(li.discount) > 0);
+  const anyDiscount = saleLines.some(li => Number(li.discount) > 0);
 
   const sellerAddress = [s.address, [s.city, s.pincode].filter(Boolean).join(" - "), s.state].filter(Boolean).join(", ");
   const buyerName = order.company?.name ?? order.customer.name;
 
-  const rows = order.order_items.map((li, i) => {
-    // What was sold, as copied onto the bill line at the sale; bills made before that copy existed
-    // show the unit as it is now.
-    const unit = (li.item_details as ItemDetails | null) ?? li.item;
-    const serial = li.serial_number ?? li.item.serial_number;
-    const config = configText({ ...unit, specs_summary: null });
-    const warranty = warrantyText(li.warranty_period, li.warranty_until?.toISOString().slice(0, 10));
-    return `
+  const rows = saleLines.map((li, i) => `
     <tr>
       <td class="c">${i + 1}</td>
-      <td>
-        <div class="item">${esc(unit.brand)} ${esc(unit.model_name)}</div>
-        ${config ? `<div class="sub">${esc(config)}</div>` : ""}
-        ${unit.specs_summary ? `<div class="sub">${esc(unit.specs_summary)}</div>` : ""}
-        <div class="sub">${esc(li.item.sku)}${serial ? ` · S/N ${esc(serial)}` : ""}${unit.grade ? ` · Grade ${esc(unit.grade)}` : ""}</div>
-        ${unit.condition_notes ? `<div class="sub">Condition: ${esc(unit.condition_notes)}</div>` : ""}
-        ${warranty ? `<div class="sub warranty">${esc(warranty)}</div>` : ""}
+      <td>${describe(li)}
       </td>
       <td class="c">${esc(li.item.hsn_code ?? DEFAULT_HSN[li.item.category] ?? "")}</td>
       <td class="c">${li.quantity}</td>
       <td class="r">${inr(Number(li.unit_price))}</td>
       ${anyDiscount ? `<td class="r">${Number(li.discount) ? inr(Number(li.discount)) : "—"}</td>` : ""}
       <td class="r">${inr(Number(li.line_total))}</td>
+    </tr>`).join("");
+
+  // Replacement units given against returns, each with the date and the units it replaced
+  const replacementRows = order.order_items.filter(isReplacementLine).map(li => {
+    const ret = order.returns.find(r => r.id === li.fromReturnId);
+    const replaced = (ret?.items ?? []).map(ri => `${ri.item.sku}${ri.quantity > 1 ? ` ×${ri.quantity}` : ""}`).join(", ");
+    return `
+    <tr>
+      <td>${ret ? fmtDate(ret.createdAt) : ""}</td>
+      <td>${describe(li, replaced)}
+      </td>
+      <td class="r">No charge</td>
     </tr>`;
   }).join("");
 
@@ -124,7 +144,7 @@ async function handleGET(_: NextRequest, { params }: { params: Promise<{ id: str
   table.totals .grand td { border-top: 2px solid #0f172a; padding-top: 8px; font-size: 15px; font-weight: 700; }
   .section { margin-top: 18px; }
   table.pay { width: 100%; border-collapse: collapse; font-size: 11px; }
-  table.pay td { padding: 4px 6px; border-bottom: 1px solid #f1f5f9; }
+  table.pay td { padding: 4px 6px; border-bottom: 1px solid #f1f5f9; vertical-align: top; }
   .pill { display: inline-block; font-size: 11px; font-weight: 700; padding: 3px 10px; border-radius: 999px; }
   .pill.paid { background: #dcfce7; color: #166534; }
   .pill.due { background: #fee2e2; color: #991b1b; }
@@ -201,6 +221,12 @@ async function handleGET(_: NextRequest, { params }: { params: Promise<{ id: str
       ${money.balance > 0 ? `<tr><td class="muted">Balance due</td><td class="r" style="color:#991b1b;font-weight:700">${inr(money.balance)}</td></tr>` : ""}
     </table>
   </div>
+
+  ${replacementRows ? `
+  <div class="section">
+    <div class="label">Replacements</div>
+    <table class="pay"><tbody>${replacementRows}</tbody></table>
+  </div>` : ""}
 
   ${order.payments.length ? `
   <div class="section">

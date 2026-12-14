@@ -10,6 +10,7 @@ import { ORDER_INCLUDE, orderProfit, orderSubtotal } from "@/lib/orders";
 import { CATEGORY_LABEL, STATUS_LABEL } from "@/lib/catalog";
 import { DEFAULT_HSN } from "@/lib/gst";
 import { purchaseDue } from "@/lib/purchases";
+import { isReplacementLine } from "@/lib/replacements";
 import { withAuth, type AuthContext } from "@/lib/require-auth";
 
 type Cell = string | number | null | undefined;
@@ -48,7 +49,7 @@ async function handleGET(req: NextRequest, { params }: { params: Promise<{ kind:
         const m = orderMoney(o);
         rows.push([
           d(o.createdAt), o.invoice_no, o.customer.name, o.company?.name, o.customer.phone, o.buyer_gst,
-          o.order_items.map(li => `${li.item.brand} ${li.item.model_name} (${li.item.sku}) x${li.quantity}`).join("; "),
+          o.order_items.map(li => `${li.item.brand} ${li.item.model_name} (${li.item.sku}) x${li.quantity}${isReplacementLine(li) ? " (replacement)" : ""}`).join("; "),
           orderSubtotal(o), Number(o.gst_amount ?? 0), m.total, MODE_LABEL[o.payment_type], m.paid, m.refunds, m.balance, orderProfit(o),
         ]);
       }
@@ -59,7 +60,8 @@ async function handleGET(req: NextRequest, { params }: { params: Promise<{ kind:
       const orders = await db.order.findMany({ where: { is_gst: true, ...(hasTs ? { createdAt: ts } : {}) }, include: ORDER_INCLUDE, orderBy: { createdAt: "asc" } });
       rows = [["Date", "Invoice", "Buyer", "Buyer GSTIN", "HSN", "Item", "Qty", "Taxable value", "GST rate %", "GST amount", "Line total"]];
       for (const o of orders) {
-        for (const li of o.order_items) {
+        // Replacement units given at no charge against a return are not a supply: no GST line
+        for (const li of o.order_items.filter(x => !isReplacementLine(x))) {
           const taxable = Number(li.line_total);
           rows.push([d(o.createdAt), o.invoice_no, o.company?.name ?? o.customer.name, o.buyer_gst,
             li.item.hsn_code ?? DEFAULT_HSN[li.item.category], `${li.item.brand} ${li.item.model_name}`, li.quantity,

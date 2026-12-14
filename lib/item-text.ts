@@ -90,10 +90,17 @@ export function shortDate(day: string): string {
   return `${d} ${MONTHS[m - 1]} ${y}`;
 }
 
+/** A replacement that keeps the rest of the original warranty (stored on its bill line, never offered
+ *  at a sale or in Settings). */
+export const REST_OF_ORIGINAL = "REST";
+
 /** The warranty line printed on a bill. Empty for bills made before warranties were recorded. */
 export function warrantyText(code: string | null | undefined, until: string | null | undefined): string {
   if (!code) return "";
   if (code === "NONE") return "No warranty";
+  if (code === REST_OF_ORIGINAL) {
+    return until ? `Warranty until ${shortDate(until)} (rest of the original warranty)` : "Rest of the original warranty";
+  }
   const label = isWarrantyCode(code) ? WARRANTY_LABEL[code] : code;
   return until ? `Warranty ${label}, until ${shortDate(until)}` : `Warranty ${label}`;
 }
