@@ -1,371 +1,357 @@
 "use client";
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useState } from "react";
+import Link from "next/link";
+import {
+  EmptyState, Field, Grade, Loading, Modal, MoneyInput, PageHeader, Panel, Segmented, SkuTag, StatusBadge, fmtDate, rs, useUI, cx,
+} from "@/components/ui";
+import { IconDownload, IconPlus, IconPrinter, IconWrench } from "@/components/icons";
+import { api, errorText } from "@/lib/api-client";
+import { useApi } from "@/components/useApi";
+import { CATEGORIES, CATEGORY_LABEL, defaultStockType } from "@/lib/catalog";
+import { DEFAULT_HSN } from "@/lib/gst";
+import { printLabels } from "@/lib/labels";
+import { useAccess } from "@/components/useAccess";
 
-const rs = (n: number) => "₹" + Number(n).toLocaleString("en-IN");
-const CATS = ["LAPTOP", "SERVER", "COMPONENT", "PERIPHERAL"];
-const STATUSES = ["IN_STOCK", "SOLD", "DAMAGED", "UNDER_REPAIR", "RETURNED"];
-
-const STATUS_COLORS: any = {
-  IN_STOCK:     { bg: "#e8f5e9", color: "#2e7d32" },
-  SOLD:         { bg: "#f3f3f3", color: "#666"    },
-  DAMAGED:      { bg: "#fdecea", color: "#c62828" },
-  UNDER_REPAIR: { bg: "#fff8e1", color: "#f57f17" },
-  RETURNED:     { bg: "#fdecea", color: "#c62828" },
+type Item = {
+  id: string; sku: string; category: string; stock_type: "INDIVIDUAL" | "BULK_QTY"; brand: string; model_name: string;
+  serial_number: string | null; processor: string | null; ram_size: string | null; storage: string | null;
+  display_size: string | null; operating_system: string | null; specs_summary: string | null; hsn_code: string | null;
+  grade: string | null; condition_notes: string | null; quantity: number; min_quantity: number;
+  cost_price: string; selling_price: string; status: string; source_type: string; createdAt: string;
+  bulk_purchase: { date: string; supplier_name: string | null; company: { name: string } | null; supplier: { name: string } | null } | null;
+  bought_from: { name: string; phone: string | null } | null;
 };
 
-const CAT_COLORS: any = {
-  LAPTOP:     { bg: "#e3f2fd", color: "#1565c0" },
-  SERVER:     { bg: "#f3e5f5", color: "#6a1b9a" },
-  COMPONENT:  { bg: "#fff8e1", color: "#f57f17" },
-  PERIPHERAL: { bg: "#e8f5e9", color: "#2e7d32" },
-};
-
-function Pill({ text, map }: { text: string; map: any }) {
-  const c = map[text] || { bg: "#eee", color: "#333" };
-  return (
-    <span style={{ fontSize: 11, padding: "2px 8px", borderRadius: 20, fontWeight: 600, background: c.bg, color: c.color, whiteSpace: "nowrap" }}>
-      {text.replace("_", " ")}
-    </span>
-  );
-}
+const STATUS_FILTERS = [
+  { value: "IN_STOCK", label: "In stock" },
+  { value: "RESERVED", label: "Reserved" },
+  { value: "SOLD", label: "Sold" },
+  { value: "DAMAGED", label: "Damaged" },
+  { value: "ALL", label: "All" },
+];
 
 const BLANK = {
-  category: "LAPTOP", stock_type: "INDIVIDUAL", brand: "", model_name: "",
-  serial_number: "", processor: "", ram_size: "", storage: "", display_size: "",
-  operating_system: "", specs_summary: "", grade: "A", condition_notes: "",
-  quantity: 1, min_quantity: 1, cost_price: "", selling_price: "",
-  source_type: "BULK", srcName: "",
+  category: "LAPTOP", brand: "", model_name: "", specs_summary: "", serial_number: "", processor: "", ram_size: "",
+  storage: "", display_size: "", operating_system: "", hsn_code: "", grade: "A", condition_notes: "",
+  quantity: "1", min_quantity: "5", cost_price: "", selling_price: "",
 };
+type Form = typeof BLANK;
 
 export default function Inventory() {
-  const [items, setItems] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [filterCat, setFilterCat] = useState("ALL");
-  const [filterStatus, setFilterStatus] = useState("IN_STOCK");
+  const { toast } = useUI();
+  const access = useAccess();
+  const canEdit = access.can("manage_stock");
+  const seeCost = access.can("see_costs");
+  const [category, setCategory] = useState("ALL");
+  const [status, setStatus] = useState("IN_STOCK");
   const [search, setSearch] = useState("");
-  const [showForm, setShowForm] = useState(false);
-  const [editId, setEditId] = useState<string | null>(null);
-  const [form, setForm] = useState<any>(BLANK);
+  const [debounced, setDebounced] = useState("");
+  const [limit, setLimit] = useState(200);
+
+  const [editing, setEditing] = useState<Item | null>(null);
+  const [formOpen, setFormOpen] = useState(false);
+  const [form, setForm] = useState<Form>(BLANK);
   const [saving, setSaving] = useState(false);
-  const [msg, setMsg] = useState("");
-  const scanRef = useRef<HTMLInputElement>(null);
 
-  function sf(k: string, v: any) {
-    if (k === "category") {
-      const isQty = v === "COMPONENT" || v === "PERIPHERAL";
-      setForm((p: any) => ({ ...p, category: v, stock_type: isQty ? "BULK_QTY" : "INDIVIDUAL", min_quantity: isQty ? 5 : 1 }));
-    } else {
-      setForm((p: any) => ({ ...p, [k]: v }));
-    }
+  const [damageItem, setDamageItem] = useState<Item | null>(null);
+  const [historyOf, setHistoryOf] = useState<Item | null>(null);
+  const [dmg, setDmg] = useState({ reason: "", qty: "1", disposition: "SCRAP" as "SCRAP" | "REPAIR" });
+
+  useEffect(() => { const t = setTimeout(() => setDebounced(search.trim()), 250); return () => clearTimeout(t); }, [search]);
+
+  const params = new URLSearchParams();
+  if (category !== "ALL") params.set("category", category);
+  if (status !== "ALL") params.set("status", status);
+  if (debounced) params.set("q", debounced);
+  const { data: itemData, loading, reload: load } = useApi<Item[]>("/api/items?" + params.toString());
+  const items = itemData ?? [];
+  const { data: countData, reload: loadCounts } = useApi<Record<string, number>>("/api/items/counts");
+  const unitsByCat = countData ?? {};
+
+  const individual = defaultStockType(form.category) === "INDIVIDUAL";
+  const editIndividual = editing ? editing.stock_type === "INDIVIDUAL" : individual;
+  const sf = (k: keyof Form, v: string) => setForm(f => ({ ...f, [k]: v }));
+
+  function openAdd() {
+    setEditing(null); setForm(BLANK); setFormOpen(true);
   }
-
-  function notify(m: string) { setMsg(m); setTimeout(() => setMsg(""), 3000); }
-
-  async function loadItems() {
-    setLoading(true);
-    const params = new URLSearchParams();
-    if (filterCat !== "ALL") params.set("category", filterCat);
-    if (filterStatus !== "ALL") params.set("status", filterStatus);
-    if (search) params.set("q", search);
-    const res = await fetch("/api/items?" + params.toString());
-    setItems(await res.json());
-    setLoading(false);
+  function openEdit(i: Item) {
+    setEditing(i);
+    setForm({
+      category: i.category, brand: i.brand, model_name: i.model_name, specs_summary: i.specs_summary ?? "",
+      serial_number: i.serial_number ?? "", processor: i.processor ?? "", ram_size: i.ram_size ?? "", storage: i.storage ?? "",
+      display_size: i.display_size ?? "", operating_system: i.operating_system ?? "", hsn_code: i.hsn_code ?? "",
+      grade: i.grade ?? "A", condition_notes: i.condition_notes ?? "", quantity: String(i.quantity),
+      min_quantity: String(i.min_quantity), cost_price: String(Number(i.cost_price)), selling_price: String(Number(i.selling_price)),
+    });
+    setFormOpen(true);
   }
-
-  useEffect(() => { loadItems(); }, [filterCat, filterStatus, search]);
 
   async function save() {
-    if (!form.brand || !form.model_name || !form.cost_price || !form.selling_price) {
-      alert("Fill in brand, model, cost price and selling price"); return;
-    }
+    if (!form.brand.trim() || !form.model_name.trim()) return toast("Enter the brand and model", "error");
+    if (!(Number(form.cost_price) > 0) || !(Number(form.selling_price) > 0)) return toast("Enter the cost and selling price", "error");
     setSaving(true);
-    const payload = {
-      ...form,
-      cost_price: Number(form.cost_price),
-      selling_price: Number(form.selling_price),
-      quantity: Number(form.quantity),
-      min_quantity: Number(form.min_quantity),
-      bulkPurchaseId: undefined,
-      boughtFromId: undefined,
+    const common = {
+      category: form.category, brand: form.brand, model_name: form.model_name, specs_summary: form.specs_summary,
+      condition_notes: form.condition_notes, hsn_code: form.hsn_code,
+      cost_price: Number(form.cost_price), selling_price: Number(form.selling_price),
     };
-    if (editId) {
-      await fetch(`/api/items/${editId}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-      notify("Item updated");
-    } else {
-      await fetch("/api/items", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-      notify("Item added to inventory");
-    }
+    const unitFields = { serial_number: form.serial_number, processor: form.processor, ram_size: form.ram_size, storage: form.storage, display_size: form.display_size, operating_system: form.operating_system, grade: form.grade || undefined };
+    try {
+      if (editing) {
+        await api(`/api/items/${editing.id}`, {
+          method: "PATCH",
+          body: editIndividual ? { ...common, ...unitFields } : { ...common, quantity: Number(form.quantity), min_quantity: Number(form.min_quantity) },
+        });
+        toast(`${editing.sku} updated`);
+      } else {
+        const created = await api<Item>("/api/items", {
+          body: individual
+            ? { ...common, ...unitFields, stock_type: "INDIVIDUAL" }
+            : { ...common, stock_type: "BULK_QTY", quantity: Number(form.quantity) || 1, min_quantity: Number(form.min_quantity) || 0 },
+        });
+        toast(`${created.sku} added to stock`);
+      }
+      setFormOpen(false);
+      load(); loadCounts();
+    } catch (e) { toast(errorText(e), "error"); }
     setSaving(false);
-    setShowForm(false);
-    setEditId(null);
-    setForm(BLANK);
-    loadItems();
   }
 
-  function startEdit(item: any) {
-    setForm({ ...item, cost_price: String(item.cost_price), selling_price: String(item.selling_price), srcName: item.bulk_purchase?.supplier?.name || item.bought_from?.name || "" });
-    setEditId(item.id);
-    setShowForm(true);
-    window.scrollTo({ top: 0, behavior: "smooth" });
+  async function submitDamage() {
+    if (!damageItem) return;
+    if (!dmg.reason.trim()) return toast("Enter what is wrong with it", "error");
+    try {
+      await api("/api/damage", { body: { itemId: damageItem.id, quantity: Number(dmg.qty) || 1, reason: dmg.reason, disposition: dmg.disposition } });
+      toast(`${damageItem.sku} moved to ${dmg.disposition === "REPAIR" ? "repair" : "damaged stock"}`);
+      setDamageItem(null);
+      load(); loadCounts();
+    } catch (e) { toast(errorText(e), "error"); }
   }
 
-  async function markDamaged(id: string) {
-    await fetch(`/api/items/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status: "DAMAGED" }) });
-    notify("Marked as damaged");
-    loadItems();
-  }
+  const sourceText = (i: Item) => {
+    if (i.bought_from) return `Bought back from ${i.bought_from.name}${i.bought_from.phone ? ` (${i.bought_from.phone})` : ""}`;
+    const bp = i.bulk_purchase;
+    if (bp) return `Purchased from ${bp.company?.name ?? bp.supplier_name ?? bp.supplier?.name ?? "supplier"} on ${new Date(bp.date).toLocaleDateString("en-IN")}`;
+    return "Added directly to inventory";
+  };
 
-  function printLabel(item: any) {
-    const w = window.open("", "_blank");
-    if (!w) return;
-    w.document.write(`
-      <!DOCTYPE html><html><head>
-      <style>
-        @page { size: 62mm 40mm; margin: 0; }
-        body { margin: 0; font-family: Arial, sans-serif; }
-        .label { width: 62mm; height: 40mm; padding: 3mm; box-sizing: border-box; display: flex; flex-direction: column; justify-content: space-between; }
-        .sku { font-size: 11pt; font-weight: bold; letter-spacing: 1px; }
-        .name { font-size: 8pt; }
-        .specs { font-size: 7pt; color: #555; }
-        .price { font-size: 10pt; font-weight: bold; }
-        img { width: 100%; height: 20mm; object-fit: contain; }
-      </style></head><body>
-      <div class="label">
-        <div>
-          <div class="sku">${item.sku}</div>
-          <div class="name">${item.brand} ${item.model_name}${item.grade ? " · Grade " + item.grade : ""}</div>
-          ${item.specs_summary ? `<div class="specs">${item.specs_summary}</div>` : ""}
-        </div>
-        <img src="/api/barcode/${item.sku}" alt="${item.sku}"/>
-        <div class="price">₹${Number(item.selling_price).toLocaleString("en-IN")}</div>
-      </div>
-      <script>window.onload = () => window.print();<\/script>
-      </body></html>
-    `);
-    w.document.close();
-  }
-
-  function handleScan(e: React.KeyboardEvent<HTMLInputElement>) {
-    if (e.key !== "Enter") return;
-    const val = (e.target as HTMLInputElement).value.trim().toUpperCase();
-    setSearch(val);
-    setFilterStatus("ALL");
-    setFilterCat("ALL");
-    (e.target as HTMLInputElement).value = "";
-  }
-
-  const th = { padding: "8px 10px", fontSize: 12, fontWeight: 600, color: "#555", borderBottom: "1px solid #eee", textAlign: "left" as const, background: "#fafafa", whiteSpace: "nowrap" as const };
-  const td = { padding: "8px 10px", fontSize: 13, borderBottom: "1px solid #f5f5f5", verticalAlign: "middle" as const };
+  const shown = items.slice(0, limit);
+  const totalUnits = Object.values(unitsByCat).reduce((a, n) => a + n, 0);
 
   return (
     <div>
-      {msg && (
-        <div style={{ position: "fixed", top: 16, right: 16, background: "#000", color: "#fff", padding: "10px 20px", borderRadius: 8, fontSize: 13, zIndex: 999 }}>
-          {msg}
-        </div>
-      )}
+      <PageHeader title="Inventory" description={`${totalUnits} units in stock`}
+        actions={<>
+          {access.can("money") && <a className="btn btn-outline" href="/api/export/stock" download><IconDownload size={16} /> Export stock</a>}
+          {access.can("purchases") && <Link className="btn btn-outline" href="/purchase">Record a purchase</Link>}
+          {canEdit && <button className="btn btn-primary" onClick={openAdd}><IconPlus size={16} /> Add item</button>}
+        </>} />
 
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.25rem" }}>
-        <h1 style={{ fontSize: 22, fontWeight: 700, margin: 0 }}>Inventory</h1>
-        <button onClick={() => { setShowForm(s => !s); setEditId(null); setForm(BLANK); }}
-          style={{ padding: "8px 16px", background: "#000", color: "#fff", border: "none", borderRadius: 8, cursor: "pointer", fontSize: 13, fontWeight: 600 }}>
-          {showForm ? "Cancel" : "+ Add item"}
-        </button>
+      <div className="mb-4 flex flex-wrap gap-2">
+        <button className="chip" aria-pressed={category === "ALL"} onClick={() => setCategory("ALL")}>All categories</button>
+        {CATEGORIES.map(c => (
+          <button key={c.value} className="chip" aria-pressed={category === c.value} onClick={() => setCategory(c.value)}>
+            {c.label} <span className="num ml-1 opacity-70">{unitsByCat[c.value] ?? 0}</span>
+          </button>
+        ))}
       </div>
 
-      {/* Add / Edit Form */}
-      {showForm && (
-        <div style={{ background: "#fff", border: "1px solid #eee", borderRadius: 12, padding: "1.5rem", marginBottom: "1.5rem" }}>
-          <h2 style={{ fontSize: 16, fontWeight: 600, marginBottom: "1rem" }}>{editId ? "Edit item" : "Add new item"}</h2>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(200px,1fr))", gap: 12 }}>
-            {[
-              { label: "Category", key: "category", type: "select", opts: CATS },
-              { label: "Brand *", key: "brand", placeholder: "Dell, HP, Logitech..." },
-              { label: "Model *", key: "model_name", placeholder: "Latitude 5490, 8GB DDR4..." },
-              { label: "Specs summary", key: "specs_summary", placeholder: "i5 · 8GB · 256GB SSD" },
-            ].map(f => (
-              <div key={f.key}>
-                <label style={{ fontSize: 12, color: "#666", display: "block", marginBottom: 4 }}>{f.label}</label>
-                {f.type === "select"
-                  ? <select value={form[f.key]} onChange={e => sf(f.key, e.target.value)} style={inp}>{(f.opts || []).map(o => <option key={o}>{o}</option>)}</select>
-                  : <input value={form[f.key]} onChange={e => sf(f.key, e.target.value)} placeholder={f.placeholder} style={inp} />
-                }
-              </div>
-            ))}
+      <div className="mb-4 flex flex-wrap items-center gap-3">
+        <Segmented value={status} onChange={setStatus} options={STATUS_FILTERS} ariaLabel="Status" />
+        <input className="input max-w-[340px] flex-1" placeholder="Search or scan: SKU, brand, model, serial" value={search}
+          onChange={e => setSearch(e.target.value)}
+          onKeyDown={e => { if (e.key === "Enter" && /^ITEM-\d+$/i.test(search.trim())) { setStatus("ALL"); setCategory("ALL"); } }} />
+      </div>
 
-            {form.stock_type === "INDIVIDUAL" && <>
-              <div>
-                <label style={lbl}>Serial number (optional)</label>
-                <input value={form.serial_number} onChange={e => sf("serial_number", e.target.value)} placeholder="Leave blank if unknown" style={inp} />
+      <Panel flush className={loading && itemData ? "opacity-60 transition-opacity" : "transition-opacity"}>
+        {!itemData ? <Loading /> : !items.length ? (
+          <EmptyState title={debounced ? "Nothing matches that search" : "No items here yet"} action={!debounced && canEdit && <button className="btn btn-primary" onClick={openAdd}>Add item</button>}>
+            {debounced ? "Try a shorter search, or switch the status filter to All." : canEdit ? "Record a purchase to add stock with its supplier, or add an item directly." : "Stock appears here once the owner or a manager adds it."}
+          </EmptyState>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="table min-w-[960px]">
+              <thead><tr>
+                <th>SKU</th><th>Item</th><th>Category</th><th className="c">Grade</th><th>Serial</th>
+                {seeCost && <th className="r">Cost</th>}<th className="r">Price</th><th className="r">Qty</th><th>Status</th><th />
+              </tr></thead>
+              <tbody>
+                {shown.map(i => (
+                  <tr key={i.id} className={i.status === "SOLD" ? "opacity-60" : ""}>
+                    <td><SkuTag sku={i.sku} /></td>
+                    <td className="max-w-[300px]">
+                      <button className="text-left font-semibold hover:text-leaf hover:underline" onClick={() => setHistoryOf(i)} title="Show history">{i.brand} {i.model_name}</button>
+                      {i.specs_summary && <div className="truncate text-[12.5px] text-muted">{i.specs_summary}</div>}
+                      {i.condition_notes && <div className="truncate text-[12.5px] text-warn">{i.condition_notes}</div>}
+                    </td>
+                    <td className="text-ink-soft">{CATEGORY_LABEL[i.category]}</td>
+                    <td className="c"><Grade g={i.grade} /></td>
+                    <td className="text-[12.5px] text-ink-soft">{i.serial_number || "—"}</td>
+                    {seeCost && <td className="r num text-ink-soft">{rs(Number(i.cost_price))}</td>}
+                    <td className="r num font-semibold">{rs(Number(i.selling_price))}</td>
+                    <td className={cx("r num", i.stock_type === "BULK_QTY" && i.quantity <= i.min_quantity && "font-semibold text-danger")}>{i.quantity}</td>
+                    <td><StatusBadge status={i.status} quantity={i.quantity} bulk={i.stock_type === "BULK_QTY"} /></td>
+                    <td className="r whitespace-nowrap">
+                      {canEdit && i.status !== "SOLD" && <button className="btn btn-ghost btn-sm" onClick={() => openEdit(i)}>Edit</button>}
+                      <button className="btn btn-ghost btn-sm" onClick={() => printLabels([i])} aria-label={`Print label for ${i.sku}`}><IconPrinter size={15} /></button>
+                      {canEdit && i.status === "IN_STOCK" && (i.stock_type === "INDIVIDUAL" || i.quantity > 0) && (
+                        <button className="btn btn-ghost btn-sm text-danger" onClick={() => { setDamageItem(i); setDmg({ reason: "", qty: "1", disposition: "SCRAP" }); }}
+                          aria-label={`Report damage on ${i.sku}`}><IconWrench size={15} /></button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {items.length > limit && (
+              <div className="border-t border-line-soft p-3 text-center">
+                <button className="btn btn-outline btn-sm" onClick={() => setLimit(l => l + 200)}>Show more ({items.length - limit} left)</button>
               </div>
-              <div>
-                <label style={lbl}>Grade</label>
-                <select value={form.grade} onChange={e => sf("grade", e.target.value)} style={inp}>
-                  <option value="A">A — Excellent</option>
-                  <option value="B">B — Good</option>
-                  <option value="C">C — Fair</option>
-                </select>
-              </div>
-              <div>
-                <label style={lbl}>Processor</label>
-                <input value={form.processor} onChange={e => sf("processor", e.target.value)} placeholder="i5 8th Gen" style={inp} />
-              </div>
-              <div>
-                <label style={lbl}>RAM</label>
-                <input value={form.ram_size} onChange={e => sf("ram_size", e.target.value)} placeholder="8GB" style={inp} />
-              </div>
-              <div>
-                <label style={lbl}>Storage</label>
-                <input value={form.storage} onChange={e => sf("storage", e.target.value)} placeholder="256GB SSD" style={inp} />
-              </div>
-              <div>
-                <label style={lbl}>Display</label>
-                <input value={form.display_size} onChange={e => sf("display_size", e.target.value)} placeholder="14 inch" style={inp} />
-              </div>
-              <div>
-                <label style={lbl}>OS</label>
-                <input value={form.operating_system} onChange={e => sf("operating_system", e.target.value)} placeholder="Windows 11 / No OS" style={inp} />
-              </div>
-            </>}
-
-            {form.stock_type === "BULK_QTY" && <>
-              <div>
-                <label style={lbl}>Quantity *</label>
-                <input type="number" min={1} value={form.quantity} onChange={e => sf("quantity", e.target.value)} style={inp} />
-              </div>
-              <div>
-                <label style={lbl}>Low stock alert (min qty)</label>
-                <input type="number" min={1} value={form.min_quantity} onChange={e => sf("min_quantity", e.target.value)} style={inp} />
-              </div>
-            </>}
-
-            <div>
-              <label style={lbl}>Cost price (₹) *</label>
-              <input type="number" value={form.cost_price} onChange={e => sf("cost_price", e.target.value)} style={inp} />
-            </div>
-            <div>
-              <label style={lbl}>Selling price (₹) *</label>
-              <input type="number" value={form.selling_price} onChange={e => sf("selling_price", e.target.value)} style={inp} />
-            </div>
-            <div>
-              <label style={lbl}>Source</label>
-              <select value={form.source_type} onChange={e => sf("source_type", e.target.value)} style={inp}>
-                <option value="BULK">Bulk purchase</option>
-                <option value="BUYBACK">Buyback (from customer)</option>
-              </select>
-            </div>
-            <div>
-              <label style={lbl}>{form.source_type === "BULK" ? "Supplier" : "Customer"} name</label>
-              <input value={form.srcName} onChange={e => sf("srcName", e.target.value)} placeholder={form.source_type === "BULK" ? "Raju Electronics..." : "Customer name..."} style={inp} />
-            </div>
-            <div style={{ gridColumn: "1/-1" }}>
-              <label style={lbl}>Condition notes</label>
-              <input value={form.condition_notes} onChange={e => sf("condition_notes", e.target.value)} placeholder="Cracked hinge, minor keyboard wear..." style={inp} />
-            </div>
+            )}
           </div>
+        )}
+      </Panel>
 
-          <div style={{ display: "flex", gap: 10, marginTop: "1.25rem", alignItems: "center" }}>
-            <button onClick={save} disabled={saving}
-              style={{ padding: "9px 20px", background: "#000", color: "#fff", border: "none", borderRadius: 8, cursor: "pointer", fontSize: 13, fontWeight: 600 }}>
-              {saving ? "Saving..." : editId ? "Save changes" : "Add to inventory"}
-            </button>
-            <button onClick={() => { setShowForm(false); setEditId(null); setForm(BLANK); }}
-              style={{ padding: "9px 16px", background: "#f5f5f5", border: "none", borderRadius: 8, cursor: "pointer", fontSize: 13 }}>
-              Cancel
-            </button>
-            {form.cost_price && form.selling_price && (
-              <span style={{ fontSize: 13, color: "#555" }}>
-                Margin: {rs(Number(form.selling_price) - Number(form.cost_price))}
+      <Modal open={formOpen} onClose={() => setFormOpen(false)} width={760}
+        title={editing ? `Edit ${editing.sku}` : "Add item to stock"}
+        footer={<>
+          <button className="btn btn-outline" onClick={() => setFormOpen(false)}>Cancel</button>
+          <button className="btn btn-primary" disabled={saving} onClick={save}>{saving ? "Saving…" : editing ? "Save changes" : "Add to stock"}</button>
+        </>}>
+        {editing && <p className="mb-4 rounded-[6px] bg-paper px-3 py-2 text-[13px] text-ink-soft">{sourceText(editing)}</p>}
+        {!editing && <p className="mb-4 text-[13px] text-muted">Use this for opening stock or corrections. To record what you paid a supplier or customer, use <Link className="text-leaf underline" href="/purchase">New purchase</Link>.</p>}
+        <div className="grid gap-3 sm:grid-cols-3">
+          <Field label="Category">
+            <select className="input" value={form.category} onChange={e => sf("category", e.target.value)}>
+              {CATEGORIES.filter(c => !editing || c.individual === editIndividual).map(c => <option key={c.value} value={c.value}>{c.label}</option>)}
+            </select>
+          </Field>
+          <Field label="Brand" required><input className="input" value={form.brand} onChange={e => sf("brand", e.target.value)} placeholder="Dell, HP, Lenovo" /></Field>
+          <Field label="Model" required><input className="input" value={form.model_name} onChange={e => sf("model_name", e.target.value)} placeholder="Latitude 5490" /></Field>
+          <Field label="Specs summary" className="sm:col-span-2"><input className="input" value={form.specs_summary} onChange={e => sf("specs_summary", e.target.value)} placeholder="i5 8th gen, 8 GB, 256 GB SSD" /></Field>
+          <Field label="HSN code" hint={`Default ${DEFAULT_HSN[form.category]}`}><input className="input" value={form.hsn_code} onChange={e => sf("hsn_code", e.target.value)} /></Field>
+
+          {editIndividual ? <>
+            <Field label="Serial number"><input className="input" value={form.serial_number} onChange={e => sf("serial_number", e.target.value)} /></Field>
+            <Field label="Grade">
+              <select className="input" value={form.grade} onChange={e => sf("grade", e.target.value)}>
+                <option value="A">A: Excellent</option><option value="B">B: Good</option><option value="C">C: Fair</option>
+              </select>
+            </Field>
+            <Field label="Processor"><input className="input" value={form.processor} onChange={e => sf("processor", e.target.value)} /></Field>
+            <Field label="RAM"><input className="input" value={form.ram_size} onChange={e => sf("ram_size", e.target.value)} /></Field>
+            <Field label="Storage"><input className="input" value={form.storage} onChange={e => sf("storage", e.target.value)} /></Field>
+            <Field label="Screen"><input className="input" value={form.display_size} onChange={e => sf("display_size", e.target.value)} /></Field>
+            <Field label="Operating system"><input className="input" value={form.operating_system} onChange={e => sf("operating_system", e.target.value)} /></Field>
+          </> : <>
+            <Field label="Quantity" required><input type="number" min={0} className="input num" value={form.quantity} onChange={e => sf("quantity", e.target.value)} /></Field>
+            <Field label="Low-stock alert at"><input type="number" min={0} className="input num" value={form.min_quantity} onChange={e => sf("min_quantity", e.target.value)} /></Field>
+          </>}
+
+          <Field label="Cost price" required><MoneyInput value={form.cost_price} onChange={v => sf("cost_price", v)} /></Field>
+          <Field label="Selling price" required><MoneyInput value={form.selling_price} onChange={v => sf("selling_price", v)} /></Field>
+          <div className="flex items-end pb-2 text-[13px]">
+            {Number(form.cost_price) > 0 && Number(form.selling_price) > 0 && (
+              <span className={Number(form.selling_price) >= Number(form.cost_price) ? "text-leaf" : "text-danger"}>
+                Margin <span className="num font-semibold">{rs(Number(form.selling_price) - Number(form.cost_price))}</span>
               </span>
             )}
           </div>
+          <Field label="Condition notes" className="sm:col-span-3"><input className="input" value={form.condition_notes} onChange={e => sf("condition_notes", e.target.value)} placeholder="Minor scratches on lid, battery 80%" /></Field>
         </div>
-      )}
+      </Modal>
 
-      {/* Filters */}
-      <div style={{ display: "flex", gap: 8, marginBottom: "1rem", flexWrap: "wrap", alignItems: "center" }}>
-        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-          {["ALL", ...CATS].map(c => (
-            <button key={c} onClick={() => setFilterCat(c)}
-              style={{ fontSize: 12, padding: "4px 12px", borderRadius: 20, border: "1px solid #ddd", background: filterCat === c ? "#000" : "#fff", color: filterCat === c ? "#fff" : "#333", cursor: "pointer", fontWeight: filterCat === c ? 600 : 400 }}>
-              {c === "ALL" ? "All" : c.charAt(0) + c.slice(1).toLowerCase()}
-            </button>
-          ))}
-          <div style={{ width: 1, background: "#ddd", margin: "0 4px" }} />
-          {["IN_STOCK", "SOLD", "DAMAGED", "ALL"].map(s => (
-            <button key={s} onClick={() => setFilterStatus(s)}
-              style={{ fontSize: 12, padding: "4px 12px", borderRadius: 20, border: "1px solid #ddd", background: filterStatus === s ? "#000" : "#fff", color: filterStatus === s ? "#fff" : "#333", cursor: "pointer", fontWeight: filterStatus === s ? 600 : 400 }}>
-              {s === "ALL" ? "All status" : s.replace("_", " ").charAt(0) + s.replace("_", " ").slice(1).toLowerCase()}
-            </button>
-          ))}
-        </div>
-        <input placeholder="Search name, brand, SKU..." value={search} onChange={e => setSearch(e.target.value)}
-          style={{ ...inp, flex: 1, minWidth: 150 }} />
-        <input ref={scanRef} placeholder="🔫 Scan barcode + Enter" onKeyDown={handleScan}
-          style={{ ...inp, width: 200 }} />
-      </div>
+      <Modal open={!!historyOf} onClose={() => setHistoryOf(null)} title={`History: ${historyOf?.sku ?? ""}`} width={640}>
+        {historyOf && <ItemHistory id={historyOf.id} seeCost={seeCost} />}
+      </Modal>
 
-      {/* Table */}
-      <div style={{ background: "#fff", border: "1px solid #eee", borderRadius: 12, overflowX: "auto" }}>
-        {loading
-          ? <p style={{ padding: "2rem", color: "#888", fontSize: 13 }}>Loading...</p>
-          : <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 900 }}>
-            <thead>
-              <tr>
-                {["SKU", "Category", "Item", "Grade", "Serial", "Cost", "Sell", "Qty", "Status", "Actions"].map(h => (
-                  <th key={h} style={th}>{h}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {!items.length && (
-                <tr><td colSpan={10} style={{ ...td, textAlign: "center", padding: "2rem", color: "#888" }}>No items found</td></tr>
-              )}
-              {items.map(item => (
-                <tr key={item.id} style={{ opacity: item.status === "SOLD" ? 0.6 : 1 }}>
-                  <td style={{ ...td, fontFamily: "monospace", fontSize: 12 }}>{item.sku}</td>
-                  <td style={td}><Pill text={item.category} map={CAT_COLORS} /></td>
-                  <td style={td}>
-                    <span style={{ fontWeight: 600 }}>{item.brand} {item.model_name}</span>
-                    {item.specs_summary && <><br /><span style={{ fontSize: 11, color: "#888" }}>{item.specs_summary}</span></>}
-                    {item.condition_notes && <><br /><span style={{ fontSize: 11, color: "#e65100" }}>{item.condition_notes}</span></>}
-                  </td>
-                  <td style={td}>{item.grade || "—"}</td>
-                  <td style={{ ...td, fontFamily: "monospace", fontSize: 11 }}>{item.serial_number || "—"}</td>
-                  <td style={{ ...td, textAlign: "right" }}>{rs(Number(item.cost_price))}</td>
-                  <td style={{ ...td, textAlign: "right", fontWeight: 600 }}>{rs(Number(item.selling_price))}</td>
-                  <td style={{ ...td, textAlign: "right" }}>{item.quantity}</td>
-                  <td style={td}><Pill text={item.status} map={STATUS_COLORS} /></td>
-                  <td style={{ ...td, whiteSpace: "nowrap" }}>
-                    {item.status !== "SOLD" && (
-                      <button onClick={() => startEdit(item)}
-                        style={{ fontSize: 12, padding: "3px 10px", marginRight: 4, border: "1px solid #ddd", borderRadius: 6, cursor: "pointer", background: "#fff" }}>
-                        Edit
-                      </button>
-                    )}
-                    <button onClick={() => printLabel(item)}
-                      style={{ fontSize: 12, padding: "3px 10px", marginRight: 4, border: "1px solid #ddd", borderRadius: 6, cursor: "pointer", background: "#fff" }}>
-                      Label
-                    </button>
-                    {item.status === "IN_STOCK" && (
-                      <button onClick={() => markDamaged(item.id)}
-                        style={{ fontSize: 12, padding: "3px 10px", border: "1px solid #ffcdd2", borderRadius: 6, cursor: "pointer", background: "#fff", color: "#c62828" }}>
-                        Damage
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        }
-      </div>
+      <Modal open={!!damageItem} onClose={() => setDamageItem(null)} title={`Report damage: ${damageItem?.sku ?? ""}`}
+        footer={<>
+          <button className="btn btn-outline" onClick={() => setDamageItem(null)}>Cancel</button>
+          <button className="btn btn-danger" onClick={submitDamage}>Move out of stock</button>
+        </>}>
+        {damageItem && (
+          <div className="space-y-3">
+            <p className="text-[13.5px]"><strong>{damageItem.brand} {damageItem.model_name}</strong> <span className="text-muted">({CATEGORY_LABEL[damageItem.category]})</span></p>
+            {damageItem.stock_type === "BULK_QTY" && (
+              <Field label="How many units" hint={`${damageItem.quantity} in stock. Only these units leave stock.`}>
+                <input type="number" min={1} max={damageItem.quantity} className="input num w-32" value={dmg.qty} onChange={e => setDmg(d => ({ ...d, qty: e.target.value }))} />
+              </Field>
+            )}
+            <Field label="What is wrong" required><input className="input" value={dmg.reason} onChange={e => setDmg(d => ({ ...d, reason: e.target.value }))} placeholder="Dead on arrival, cracked screen" /></Field>
+            <Field label="What happens next">
+              <Segmented value={dmg.disposition} onChange={v => setDmg(d => ({ ...d, disposition: v }))}
+                options={[{ value: "SCRAP", label: "Write off" }, { value: "REPAIR", label: "Send for repair" }]} />
+            </Field>
+            <p className="text-[12.5px] text-muted">
+              {dmg.disposition === "SCRAP"
+                ? <>Loss at cost: <span className="num">{rs(Number(damageItem.cost_price) * (damageItem.stock_type === "BULK_QTY" ? Number(dmg.qty) || 1 : 1))}</span>. You can still restore it from Returns &amp; damage.</>
+                : "It will show under Returns & damage until you restore it to stock."}
+            </p>
+          </div>
+        )}
+      </Modal>
+      {status === "RESERVED" && items.length > 0 && <p className="mt-3 text-[12.5px] text-muted">Reserved units are held for advance bookings. <Link href="/bookings" className="text-leaf underline">See bookings</Link></p>}
     </div>
   );
 }
 
-const inp: React.CSSProperties = {
-  padding: "7px 10px", border: "1px solid #ddd", borderRadius: 7,
-  fontSize: 13, width: "100%", outline: "none", boxSizing: "border-box",
+// ── Item history: where it came from and everything that happened to it ──
+
+type History = Item & {
+  order_items: { id: string; quantity: number; line_total: string; order: { id: string; invoice_no: string; createdAt: string; customer: { name: string; phone: string | null } } }[];
+  damage_logs: { id: string; quantity: number; reason: string; disposition: string; resolved_at: string | null; createdAt: string }[];
+  return_items: { id: string; quantity: number; return: { createdAt: string; resolution: string; reason: string } }[];
 };
-const lbl: React.CSSProperties = { fontSize: 12, color: "#666", display: "block", marginBottom: 4 };
+
+const RESOLUTION: Record<string, string> = { REPLACED: "Returned and replaced", REFUNDED: "Returned and refunded", DAMAGED: "Returned faulty, refunded" };
+
+function ItemHistory({ id, seeCost }: { id: string; seeCost: boolean }) {
+  const { data: h } = useApi<History>(`/api/items/${id}`);
+  if (!h) return <Loading />;
+  const bp = h.bulk_purchase;
+  const events: { at: string; title: React.ReactNode; detail?: React.ReactNode; tone?: string }[] = [
+    {
+      at: bp?.date ?? h.createdAt,
+      title: h.bought_from ? <>Bought back from {h.bought_from.name}</> : bp ? <>Purchased from {bp.company?.name ?? bp.supplier_name ?? bp.supplier?.name ?? "supplier"}</> : "Added to stock",
+      detail: <>{seeCost && <>Cost <span className="num">{rs(Number(h.cost_price))}</span></>}{h.bought_from?.phone ? `${seeCost ? ", s" : "S"}eller phone ${h.bought_from.phone}` : ""}</>,
+    },
+    ...h.order_items.map(li => ({
+      at: li.order.createdAt,
+      title: <>Sold on <a className="num text-leaf underline" href={`/api/orders/${li.order.id}/invoice`} target="_blank" rel="noreferrer">{li.order.invoice_no}</a> to {li.order.customer.name}</>,
+      detail: <>{li.quantity > 1 ? `${li.quantity} units, ` : ""}<span className="num">{rs(li.line_total)}</span>{li.order.customer.phone ? `, ${li.order.customer.phone}` : ""}</>,
+      tone: "text-leaf",
+    })),
+    ...h.return_items.map(r => ({
+      at: r.return.createdAt,
+      title: RESOLUTION[r.return.resolution] ?? "Returned",
+      detail: <>{r.quantity > 1 ? `${r.quantity} units. ` : ""}{r.return.reason}</>,
+      tone: "text-bank",
+    })),
+    ...h.damage_logs.flatMap(d => [
+      { at: d.createdAt, title: d.disposition === "REPAIR" ? "Sent for repair" : "Marked damaged", detail: <>{d.quantity > 1 ? `${d.quantity} units. ` : ""}{d.reason}</>, tone: "text-danger" },
+      ...(d.resolved_at ? [{ at: d.resolved_at, title: "Back in stock", detail: undefined, tone: "text-leaf" }] : []),
+    ]),
+  ].sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime());
+
+  return (
+    <div>
+      <div className="mb-4 flex flex-wrap items-center gap-2 text-[13.5px]">
+        <SkuTag sku={h.sku} /><span className="font-semibold">{h.brand} {h.model_name}</span>{h.grade && <Grade g={h.grade} />}
+        <StatusBadge status={h.status} quantity={h.quantity} bulk={h.stock_type === "BULK_QTY"} />
+        {h.serial_number && <span className="text-muted">Serial {h.serial_number}</span>}
+      </div>
+      <ol className="relative space-y-4 border-l-2 border-line-soft pl-5">
+        {events.map((e, i) => (
+          <li key={i} className="relative">
+            <span className={cx("absolute -left-[27px] top-1 h-3 w-3 rounded-full border-2 border-white bg-current", e.tone ?? "text-ink-soft")} aria-hidden />
+            <p className="text-[12px] text-muted">{fmtDate(e.at, true)}</p>
+            <p className="font-medium">{e.title}</p>
+            {e.detail && <p className="text-[13px] text-ink-soft">{e.detail}</p>}
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}

@@ -1,61 +1,19 @@
-// src/lib/barcode.ts
-// Generates a Code 128 barcode as a PNG Buffer (for printing labels)
-// Usage: const png = await generateBarcode("ITEM-001")
+// lib/barcode.ts
+// Code 128 barcode as SVG: drawn as vectors, so it prints sharp on any label printer.
+// Labels are printed by lib/labels.ts.   Usage: const svg = generateBarcodeSvg("ITEM-001")
 
-import bwipjs from "bwip-js";
+import bwipjs from "bwip-js/node"; // the server build; it declares its own types
 
-export async function generateBarcode(sku: string): Promise<Buffer> {
-  return bwipjs.toBuffer({
-    bcid: "code128",      // Code 128 — works with all standard scanners
+export function generateBarcodeSvg(sku: string): string {
+  const svg = bwipjs.toSVG({
+    bcid: "code128",      // Code 128: every USB scanner reads it
     text: sku,
-    scale: 3,
-    height: 12,           // Bar height in mm
-    includetext: true,    // Print the SKU text below the barcode
-    textxalign: "center",
+    scale: 2,
+    height: 10,           // bar height in mm
+    includetext: false,   // the label prints the SKU in large type above the bars
+    paddingwidth: 10,     // blank margin of 10 bar widths on each side, which scanners need
   });
-}
-
-// Generate a printable label as HTML (send this to the browser's print dialog)
-export function generateLabelHTML(item: {
-  sku: string;
-  brand: string;
-  model_name: string;
-  specs_summary?: string | null;
-  grade?: string | null;
-  selling_price: number | string;
-}): string {
-  return `
-<!DOCTYPE html>
-<html>
-<head>
-  <style>
-    @page { size: 62mm 40mm; margin: 0; }
-    body { margin: 0; font-family: Arial, sans-serif; }
-    .label {
-      width: 62mm; height: 40mm;
-      padding: 3mm;
-      display: flex; flex-direction: column;
-      justify-content: space-between;
-      box-sizing: border-box;
-    }
-    .sku   { font-size: 10pt; font-weight: bold; letter-spacing: 1px; }
-    .name  { font-size: 8pt; }
-    .specs { font-size: 7pt; color: #555; }
-    .price { font-size: 9pt; font-weight: bold; }
-    img    { width: 100%; }
-  </style>
-</head>
-<body>
-  <div class="label">
-    <div>
-      <div class="sku">${item.sku}</div>
-      <div class="name">${item.brand} ${item.model_name}${item.grade ? ` · Grade ${item.grade}` : ""}</div>
-      ${item.specs_summary ? `<div class="specs">${item.specs_summary}</div>` : ""}
-    </div>
-    <img src="/api/barcode/${item.sku}" alt="${item.sku}"/>
-    <div class="price">₹${Number(item.selling_price).toLocaleString("en-IN")}</div>
-  </div>
-  <script>window.onload = () => window.print();</script>
-</body>
-</html>`;
+  // Give the image a size, so the label page can lay it out before printing.
+  const box = /viewBox="0 0 ([\d.]+) ([\d.]+)"/.exec(svg);
+  return box ? svg.replace("<svg ", `<svg width="${box[1]}" height="${box[2]}" `) : svg;
 }

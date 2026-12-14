@@ -1,26 +1,165 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
+/*
+  StockPad design tokens
+  Workshop green + label yellow. Bahnschrift (DIN, ships with Windows) for figures,
+  headings and SKUs, like printed asset tags; Segoe UI Variable for reading text.
+*/
+@theme {
+  --color-ink: #17211d;
+  --color-ink-soft: #4a5853;
+  --color-muted: #6b7a74;
+  --color-paper: #f4f6f5;
+  --color-panel: #ffffff;
+  --color-line: #dce3e0;
+  --color-line-soft: #ebefed;
+  --color-pcb: #123b2f;
+  --color-pcb-2: #1a4a3c;
+  --color-leaf: #1e7a57;
+  --color-leaf-dark: #165f43;
+  --color-leaf-tint: #e6f3ed;
+  --color-tag: #f5c518;
+  --color-tag-tint: #fff7d6;
+  --color-danger: #b42318;
+  --color-danger-tint: #fdecea;
+  --color-warn: #a15c07;
+  --color-warn-tint: #fef4e2;
+  --color-upi: #175cd3;
+  --color-upi-tint: #e8f0fd;
+  --color-bank: #6941c6;
+  --color-bank-tint: #f1ebfd;
+
+  --font-sans: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  --font-display: Bahnschrift, "DIN Alternate", "Barlow", "Roboto Condensed", "Segoe UI", sans-serif;
 }
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
+@layer base {
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    background: var(--color-paper);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  h1, h2, h3 { font-family: var(--font-display); letter-spacing: -0.005em; }
+  input, select, textarea, button { font: inherit; color: inherit; }
+  :focus-visible { outline: 2px solid var(--color-leaf); outline-offset: 2px; }
+  ::selection { background: var(--color-tag); color: var(--color-ink); }
+  /* Codes typed into a box (serials, SKUs, GSTIN) show in capitals; the hint in an empty box
+     ("Scan the sticker", "Unit 1") stays in normal writing. */
+  .uppercase::placeholder { text-transform: none; }
+  table { font-variant-numeric: tabular-nums; }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition: none !important; animation: none !important; }
   }
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+@layer components {
+  /* Figures: totals, prices, counts */
+  .num { font-family: var(--font-display); font-variant-numeric: tabular-nums; letter-spacing: 0.01em; }
+
+  .panel { background: var(--color-panel); border: 1px solid var(--color-line); border-radius: 10px; }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 16px; border-bottom: 1px solid var(--color-line-soft); }
+  .panel-title { font-family: var(--font-display); font-size: 15px; font-weight: 600; }
+  .panel-body { padding: 16px; }
+
+  .label { display: block; font-size: 12.5px; font-weight: 500; color: var(--color-ink-soft); margin-bottom: 5px; }
+  .hint { font-size: 12px; color: var(--color-muted); margin-top: 4px; }
+  .input {
+    width: 100%; height: 36px; padding: 0 10px;
+    background: #fff; border: 1px solid #c9d3cf; border-radius: 6px;
+    transition: border-color .12s, box-shadow .12s;
+  }
+  textarea.input { height: auto; padding: 8px 10px; min-height: 64px; }
+  .input:hover { border-color: #aab8b2; }
+  .input:focus { outline: none; border-color: var(--color-leaf); box-shadow: 0 0 0 3px rgba(30, 122, 87, .15); }
+  .input:disabled, .input[readonly] { background: var(--color-paper); color: var(--color-ink-soft); }
+  .input-invalid { border-color: var(--color-danger); }
+
+  /* The barcode scan field: the one loud input, in label yellow when ready */
+  .scan {
+    width: 100%; height: 48px; padding: 0 14px 0 44px;
+    font-family: var(--font-display); font-size: 17px; letter-spacing: 0.04em;
+    background: #fff; border: 2px solid var(--color-ink); border-radius: 8px;
+    background-image: repeating-linear-gradient(90deg, var(--color-ink) 0 2px, transparent 2px 4px, var(--color-ink) 4px 5px, transparent 5px 8px);
+    background-size: 18px 20px; background-position: 14px center; background-repeat: no-repeat;
+  }
+  .scan:focus { outline: none; border-color: var(--color-ink); box-shadow: 0 0 0 4px var(--color-tag); }
+
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 36px; padding: 0 14px; border-radius: 6px; border: 1px solid transparent;
+    font-weight: 600; font-size: 13.5px; white-space: nowrap; cursor: pointer;
+    transition: background-color .12s, border-color .12s, color .12s;
+  }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  .btn-primary { background: var(--color-leaf); color: #fff; }
+  .btn-primary:hover:not(:disabled) { background: var(--color-leaf-dark); }
+  .btn-dark { background: var(--color-ink); color: #fff; }
+  .btn-dark:hover:not(:disabled) { background: #000; }
+  .btn-outline { background: #fff; border-color: #c9d3cf; color: var(--color-ink); }
+  .btn-outline:hover:not(:disabled) { border-color: var(--color-ink-soft); background: var(--color-paper); }
+  .btn-ghost { background: transparent; color: var(--color-ink-soft); }
+  .btn-ghost:hover:not(:disabled) { background: var(--color-line-soft); color: var(--color-ink); }
+  .btn-danger { background: #fff; border-color: #f1c4bf; color: var(--color-danger); }
+  .btn-danger:hover:not(:disabled) { background: var(--color-danger-tint); }
+  .btn-sm { height: 30px; padding: 0 10px; font-size: 12.5px; }
+  .btn-lg { height: 46px; padding: 0 20px; font-size: 15px; }
+
+  .table { width: 100%; border-collapse: collapse; }
+  .table th {
+    text-align: left; font-weight: 600; font-size: 12.5px; color: var(--color-muted);
+    padding: 9px 12px; border-bottom: 1px solid var(--color-line); background: #fafbfa; white-space: nowrap;
+  }
+  .table td { padding: 10px 12px; border-bottom: 1px solid var(--color-line-soft); vertical-align: middle; }
+  .table tbody tr:last-child td { border-bottom: 0; }
+  .table tbody tr:hover td { background: #fafcfb; }
+  .table .r { text-align: right; }
+  .table .c { text-align: center; }
+
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px;
+    border-radius: 4px; font-size: 12px; font-weight: 600; white-space: nowrap;
+  }
+
+  /* Asset-tag SKU chip, styled like the printed label stuck on each unit */
+  .sku-tag {
+    display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 7px 0 5px;
+    font-family: var(--font-display); font-size: 12.5px; font-weight: 600; letter-spacing: 0.03em;
+    background: #fff; border: 1px solid #b9c5c0; border-radius: 3px; color: var(--color-ink); white-space: nowrap;
+  }
+  .sku-tag::before {
+    content: ""; width: 12px; height: 12px; flex: none;
+    background: repeating-linear-gradient(90deg, var(--color-ink) 0 1.5px, transparent 1.5px 3px, var(--color-ink) 3px 4px, transparent 4px 5.5px);
+  }
+
+  /* Grade sticker, like the round A/B/C stickers refurbishers put on laptops */
+  .grade {
+    display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%;
+    font-family: var(--font-display); font-size: 12px; font-weight: 700; flex: none;
+  }
+  .grade-A { background: #d1f0e0; color: #0d5c3d; box-shadow: inset 0 0 0 1.5px #3aa776; }
+  .grade-B { background: #fff3c4; color: #7a5600; box-shadow: inset 0 0 0 1.5px #e0b100; }
+  .grade-C { background: #ffe1d6; color: #8a2d10; box-shadow: inset 0 0 0 1.5px #e0724c; }
+
+  .seg { display: inline-flex; background: var(--color-line-soft); border-radius: 7px; padding: 3px; gap: 2px; }
+  .seg button {
+    height: 30px; padding: 0 12px; border-radius: 5px; border: 0; background: transparent; cursor: pointer;
+    font-size: 13px; font-weight: 500; color: var(--color-ink-soft); white-space: nowrap;
+  }
+  .seg button[aria-pressed="true"] { background: #fff; color: var(--color-ink); font-weight: 600; box-shadow: 0 1px 2px rgba(23, 33, 29, .12); }
+
+  .chip {
+    height: 30px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--color-line);
+    background: #fff; font-size: 13px; color: var(--color-ink-soft); cursor: pointer; white-space: nowrap;
+  }
+  .chip[aria-pressed="true"] { background: var(--color-ink); border-color: var(--color-ink); color: #fff; }
+}
+
+@media print {
+  body { background: #fff; font-size: 12px; }
+  .panel { break-inside: avoid; }
+  .btn, .seg, .chip { display: none !important; }
 }

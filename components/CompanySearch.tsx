@@ -1,58 +1,59 @@
 "use client";
-import { useState, useEffect, useRef } from "react";
+// components/CompanySearch.tsx — type-ahead company picker backed by Masters
 
-interface Company {
+import { useEffect, useId, useRef, useState } from "react";
+import { Badge } from "./ui";
+import { IconX } from "./icons";
+import { useAccess } from "./useAccess";
+
+export interface Company {
   id:         string;
   name:       string;
   short_name: string | null;
   gst_number: string | null;
+  phone:      string | null;
   location:   string | null;
   type:       string;
 }
 
 interface Props {
-  type?:        "SELLER" | "BUYER" | "ALL"; // filter by company type
-  value:        string;                      // selected company id
+  type?:        "SELLER" | "BUYER";
+  value:        string;                       // selected company id ("" = none)
   onChange:     (company: Company | null) => void;
   placeholder?: string;
 }
 
 export default function CompanySearch({ type, value, onChange, placeholder }: Props) {
+  const canAdd = useAccess().can("companies");
   const [query, setQuery]       = useState("");
   const [results, setResults]   = useState<Company[]>([]);
   const [open, setOpen]         = useState(false);
+  const [active, setActive]     = useState(0);
   const [selected, setSelected] = useState<Company | null>(null);
+  const [prevValue, setPrevValue] = useState(value);
   const ref = useRef<HTMLDivElement>(null);
+  const listId = useId();
 
-  // Load selected company name on mount if value is set
-  useEffect(() => {
-    if (value && !selected) {
-      fetch(`/api/companies?q=`)
-        .then(r => r.json())
-        .then((all: Company[]) => {
-          const found = all.find(c => c.id === value);
-          if (found) { setSelected(found); setQuery(found.name); }
-        });
-    }
-    if (!value) { setSelected(null); setQuery(""); }
-  }, [value]);
+  // Parent cleared the selection (e.g. after saving): reset the box
+  if (value !== prevValue) {
+    setPrevValue(value);
+    if (!value) { setSelected(null); setQuery(""); setResults([]); }
+  }
 
-  // Search as user types
   useEffect(() => {
-    if (!query || selected) return;
+    if (!query.trim() || selected) return;
     const timer = setTimeout(async () => {
-      const params = new URLSearchParams({ q: query });
-      if (type && type !== "ALL") {
-  params.set("type", type);
-}
+      const params = new URLSearchParams({ q: query.trim() });
+      if (type) params.set("type", type);
       const res = await fetch("/api/companies?" + params.toString());
+      if (!res.ok) return;
       setResults(await res.json());
+      setActive(0);
       setOpen(true);
     }, 150);
     return () => clearTimeout(timer);
-  }, [query]);
+  }, [query, selected, type]);
 
-  // Close dropdown when clicking outside
   useEffect(() => {
     function handle(e: MouseEvent) {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
@@ -61,141 +62,74 @@ export default function CompanySearch({ type, value, onChange, placeholder }: Pr
     return () => document.removeEventListener("mousedown", handle);
   }, []);
 
-  function select(company: Company) {
-    setSelected(company);
-    setQuery(company.name);
-    setResults([]);
-    setOpen(false);
-    onChange(company);
+  function select(c: Company) {
+    setSelected(c); setQuery(c.name); setResults([]); setOpen(false); onChange(c);
   }
-
   function clear() {
-    setSelected(null);
-    setQuery("");
-    setResults([]);
-    onChange(null);
+    setSelected(null); setQuery(""); setResults([]); onChange(null);
   }
-
-  const TYPE_COLORS: any = {
-    BUYER:  { bg: "#e3f2fd", color: "#1565c0" },
-    SELLER: { bg: "#e8f5e9", color: "#2e7d32" },
-    BOTH:   { bg: "#f3e5f5", color: "#6a1b9a" },
-  };
 
   return (
-    <div ref={ref} style={{ position: "relative" }}>
-      <div style={{ position: "relative" }}>
+    <div ref={ref} className="relative">
+      <div className="relative">
         <input
+          className="input pr-8"
           value={query}
-          onChange={e => {
-            setQuery(e.target.value);
-            if (selected) { setSelected(null); onChange(null); }
-          }}
+          role="combobox"
+          aria-expanded={open && !selected && query.trim().length > 0}
+          aria-controls={listId}
+          aria-activedescendant={open && results[active] ? `${listId}-${active}` : undefined}
+          aria-autocomplete="list"
+          placeholder={placeholder || "Type company name or short name…"}
+          style={selected ? { background: "var(--color-leaf-tint)", borderColor: "var(--color-leaf)" } : undefined}
+          onChange={e => { setQuery(e.target.value); if (selected) { setSelected(null); onChange(null); } }}
           onFocus={() => { if (results.length) setOpen(true); }}
-          placeholder={placeholder || "Type company name..."}
-          style={{
-            padding: "7px 32px 7px 10px",
-            border: "1px solid #ddd",
-            borderRadius: 7,
-            fontSize: 13,
-            width: "100%",
-            boxSizing: "border-box" as const,
-            background: selected ? "#f0fdf4" : "#fff",
+          onKeyDown={e => {
+            if (!open || !results.length) return;
+            if (e.key === "ArrowDown") { e.preventDefault(); setActive(a => Math.min(a + 1, results.length - 1)); }
+            if (e.key === "ArrowUp") { e.preventDefault(); setActive(a => Math.max(a - 1, 0)); }
+            if (e.key === "Enter") { e.preventDefault(); select(results[active]); }
+            if (e.key === "Escape") setOpen(false);
           }}
         />
-        {/* Clear button */}
         {(query || selected) && (
-          <button onClick={clear} style={{
-            position: "absolute", right: 8, top: "50%", transform: "translateY(-50%)",
-            background: "none", border: "none", cursor: "pointer", fontSize: 14,
-            color: "#aaa", padding: 0, lineHeight: 1,
-          }}>✕</button>
+          <button type="button" onClick={clear} aria-label="Clear company"
+            className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted hover:text-ink"><IconX size={14} /></button>
         )}
       </div>
 
-      {/* Selected company details */}
       {selected && (
-        <div style={{
-          marginTop: 4, padding: "6px 10px", background: "#f0fdf4",
-          border: "1px solid #c8e6c9", borderRadius: 6, fontSize: 12,
-          display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap",
-        }}>
-          {selected.short_name && (
-            <span style={{ fontWeight: 700, fontFamily: "monospace" }}>{selected.short_name}</span>
-          )}
-          {selected.gst_number && (
-            <span style={{ color: "#1565c0", fontFamily: "monospace" }}>GST: {selected.gst_number}</span>
-          )}
-          {selected.location && (
-            <span style={{ color: "#555" }}>📍 {selected.location}</span>
-          )}
-          <span style={{
-            fontSize: 10, padding: "1px 6px", borderRadius: 10, fontWeight: 600,
-            background: TYPE_COLORS[selected.type]?.bg, color: TYPE_COLORS[selected.type]?.color,
-          }}>{selected.type}</span>
+        <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[12.5px] text-ink-soft">
+          {selected.short_name && <Badge tone="dark">{selected.short_name}</Badge>}
+          {selected.gst_number && <span>GSTIN {selected.gst_number}</span>}
+          {selected.location && <span>{selected.location}</span>}
         </div>
       )}
 
-      {/* Dropdown suggestions */}
-      {open && results.length > 0 && !selected && (
-        <div style={{
-          position: "absolute", top: "100%", left: 0, right: 0, zIndex: 200,
-          background: "#fff", border: "1px solid #ddd", borderRadius: 8,
-          boxShadow: "0 4px 16px rgba(0,0,0,0.12)", marginTop: 2, overflow: "hidden",
-        }}>
-          {results.map(c => (
-            <div key={c.id} onClick={() => select(c)}
-              style={{
-                padding: "10px 12px", cursor: "pointer", borderBottom: "1px solid #f5f5f5",
-                display: "flex", alignItems: "center", gap: 10,
-              }}
-              onMouseEnter={e => (e.currentTarget.style.background = "#f9f9f9")}
-              onMouseLeave={e => (e.currentTarget.style.background = "#fff")}
-            >
-              <div style={{ flex: 1 }}>
-                <div style={{ fontWeight: 600, fontSize: 13 }}>
-                  {c.name}
-                  {c.short_name && <span style={{ fontWeight: 400, color: "#888", fontSize: 12, marginLeft: 6 }}>({c.short_name})</span>}
-                </div>
-                <div style={{ fontSize: 11, color: "#888", marginTop: 2, display: "flex", gap: 8 }}>
-                  {c.gst_number && <span style={{ color: "#1565c0" }}>GST: {c.gst_number}</span>}
-                  {c.location && <span>📍 {c.location}</span>}
-                </div>
-              </div>
-              <span style={{
-                fontSize: 10, padding: "2px 8px", borderRadius: 10, fontWeight: 600, whiteSpace: "nowrap",
-                background: TYPE_COLORS[c.type]?.bg, color: TYPE_COLORS[c.type]?.color,
-              }}>{c.type}</span>
-            </div>
+      {open && !selected && query.trim().length > 0 && (
+        <div id={listId} role="listbox" className="absolute left-0 right-0 top-full z-[150] mt-1 overflow-hidden rounded-[8px] border border-line bg-white shadow-[0_12px_32px_rgba(18,30,26,.16)]">
+          {results.length === 0 && (
+            <p className="px-3 py-2.5 text-[13px] text-muted">No company matches “{query}”.</p>
+          )}
+          {results.map((c, i) => (
+            <button type="button" key={c.id} id={`${listId}-${i}`} role="option" aria-selected={i === active} onMouseDown={e => e.preventDefault()} onClick={() => select(c)}
+              className={`flex w-full items-center gap-3 border-b border-line-soft px-3 py-2.5 text-left last:border-0 ${i === active ? "bg-paper" : "bg-white"}`}>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[13.5px] font-semibold">
+                  {c.name}{c.short_name && <span className="ml-1.5 font-normal text-muted">({c.short_name})</span>}
+                </span>
+                <span className="block truncate text-[12px] text-muted">{[c.gst_number, c.location].filter(Boolean).join(", ") || "No GSTIN or location saved"}</span>
+              </span>
+              <Badge tone={c.type === "BUYER" ? "blue" : c.type === "SELLER" ? "green" : "gray"}>
+                {c.type === "BUYER" ? "Buyer" : c.type === "SELLER" ? "Seller" : "Both"}
+              </Badge>
+            </button>
           ))}
-          {/* Add new shortcut */}
-          <div
-            onClick={() => window.open("/masters", "_blank")}
-            style={{ padding: "8px 12px", cursor: "pointer", background: "#f9f9f9", fontSize: 12, color: "#555", textAlign: "center" }}
-            onMouseEnter={e => (e.currentTarget.style.background = "#f0f0f0")}
-            onMouseLeave={e => (e.currentTarget.style.background = "#f9f9f9")}
-          >
-            + Add "{query}" to Masters →
-          </div>
-        </div>
-      )}
-
-      {/* No results */}
-      {open && query.length > 1 && results.length === 0 && !selected && (
-        <div style={{
-          position: "absolute", top: "100%", left: 0, right: 0, zIndex: 200,
-          background: "#fff", border: "1px solid #ddd", borderRadius: 8,
-          boxShadow: "0 4px 16px rgba(0,0,0,0.12)", marginTop: 2,
-        }}>
-          <div style={{ padding: "10px 12px", fontSize: 13, color: "#888" }}>
-            No company found for "{query}"
-          </div>
-          <div
-            onClick={() => window.open("/masters", "_blank")}
-            style={{ padding: "8px 12px", cursor: "pointer", background: "#f9f9f9", fontSize: 12, color: "#1565c0", textAlign: "center", borderTop: "1px solid #eee" }}
-          >
-            + Add to Masters →
-          </div>
+          {canAdd && (
+            <a href="/masters" target="_blank" rel="noreferrer" className="block bg-paper px-3 py-2 text-center text-[12.5px] font-medium text-leaf hover:underline">
+              Add a new company in Companies
+            </a>
+          )}
         </div>
       )}
     </div>
