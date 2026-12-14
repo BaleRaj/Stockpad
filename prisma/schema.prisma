@@ -9,6 +9,8 @@ datasource db {
 
 enum ItemCategory {
   LAPTOP
+  DESKTOP // desktop CPU / tower
+  MONITOR
   SERVER
   COMPONENT
   PERIPHERAL
@@ -26,6 +28,7 @@ enum SourceType {
 
 enum ItemStatus {
   IN_STOCK
+  RESERVED // held for an advance booking
   SOLD
   DAMAGED
   UNDER_REPAIR
@@ -56,26 +59,57 @@ enum CompanyType {
   BOTH
 }
 
+// CREDIT is only used on orders and purchases ("pay later"); money that actually moves is CASH, GPAY or BANK.
 enum PaymentType {
   CASH
   GPAY
   CREDIT
+  BANK
+}
+
+enum BookingStatus {
+  OPEN
+  DELIVERED
+  CANCELLED
+}
+
+// ─── Business settings (single row, id = "default") ─────
+
+model Setting {
+  id                String   @id @default("default")
+  business_name     String   @default("My Business")
+  tagline           String?
+  address           String?
+  city              String?
+  state             String?
+  state_code        String? // GST state code, e.g. 27 for Maharashtra
+  pincode           String?
+  phone             String?
+  email             String?
+  gst_number        String?
+  bank_name         String?
+  bank_account      String?
+  bank_ifsc         String?
+  upi_id            String?
+  invoice_terms     String?
+  warranty_defaults Json? // default warranty code per category, e.g. {"LAPTOP": "3M"}
+  updatedAt         DateTime @updatedAt
 }
 
 // ─── Company Masters ─────────────────────────────────────
 
 model Company {
-  id         String      @id @default(cuid())
+  id         String         @id @default(cuid())
   name       String
   short_name String?
   gst_number String?
   phone      String?
   location   String?
-  type       CompanyType @default(BOTH)
+  type       CompanyType    @default(BOTH)
   purchases  BulkPurchase[]
   orders     Order[]
-  createdAt  DateTime    @default(now())
-  updatedAt  DateTime    @updatedAt
+  createdAt  DateTime       @default(now())
+  updatedAt  DateTime       @updatedAt
 }
 
 // ─── Supplier (legacy) ───────────────────────────────────
@@ -91,21 +125,42 @@ model Supplier {
   createdAt      DateTime       @default(now())
 }
 
-// ─── Bulk Purchases ──────────────────────────────────────
+// ─── Purchases ───────────────────────────────────────────
+// One row per intake: a supplier purchase or a customer buyback.
 
 model BulkPurchase {
-  id            String    @id @default(cuid())
-  company       Company?  @relation(fields: [companyId], references: [id])
+  id            String            @id @default(cuid())
+  company       Company?          @relation(fields: [companyId], references: [id])
   companyId     String?
-  supplier      Supplier? @relation(fields: [supplierId], references: [id])
+  supplier      Supplier?         @relation(fields: [supplierId], references: [id])
   supplierId    String?
   supplier_name String?
   location      String?
-  date          DateTime  @default(now())
-  total_cost    Decimal   @db.Decimal(10, 2)
+  date          DateTime          @default(now())
+  total_cost    Decimal           @db.Decimal(10, 2)
+  payment_type  PaymentType       @default(CASH) // CREDIT = not paid yet
   notes         String?
   items         Item[]
-  createdAt     DateTime  @default(now())
+  payments      SupplierPayment[] // paying off a purchase made on credit
+  createdAt     DateTime          @default(now())
+
+  @@index([date])
+}
+
+// Money paid to a supplier later, against a purchase made on credit
+model SupplierPayment {
+  id         String       @id @default(cuid())
+  purchase   BulkPurchase @relation(fields: [purchaseId], references: [id])
+  purchaseId String
+  amount     Decimal      @db.Decimal(10, 2)
+  mode       PaymentType // CASH, GPAY or BANK
+  reference  String?
+  note       String?
+  date       DateTime     @default(now())
+  createdAt  DateTime     @default(now())
+
+  @@index([purchaseId])
+  @@index([date])
 }
 
 // ─── Customers ───────────────────────────────────────────
@@ -140,6 +195,7 @@ model Item {
   specs_summary    String?
   grade            ItemGrade?
   condition_notes  String?
+  hsn_code         String?
   quantity         Int           @default(1)
   min_quantity     Int           @default(1)
   cost_price       Decimal       @db.Decimal(10, 2)
@@ -153,12 +209,15 @@ model Item {
   order_items      OrderItem[]
   damage_logs      DamageLog[]
   return_items     ReturnItem[]
+  replaced_in      Return[]      @relation("ReturnReplacement")
+  bookings         Booking[]
   createdAt        DateTime      @default(now())
   updatedAt        DateTime      @updatedAt
 
   @@index([status])
   @@index([category])
   @@index([sku])
+  @@index([serial_number])
 }
 
 // ─── Orders ──────────────────────────────────────────────
@@ -177,24 +236,33 @@ model Order {
   is_gst       Boolean     @default(false)
   buyer_gst    String?
   gst_amount   Decimal?    @db.Decimal(10, 2)
+  due_date     DateTime?
   invoice      Invoice?
   returns      Return[]
+  payments     Payment[]
+  booking      Booking?
   notes        String?
   createdAt    DateTime    @default(now())
 
   @@index([customerId])
+  @@index([createdAt])
 }
 
 model OrderItem {
-  id         String  @id @default(cuid())
-  order      Order   @relation(fields: [orderId], references: [id])
-  orderId    String
-  item       Item    @relation(fields: [itemId], references: [id])
-  itemId     String
-  quantity   Int     @default(1)
-  unit_price Decimal @db.Decimal(10, 2)
-  discount   Decimal @db.Decimal(10, 2) @default(0)
-  line_total Decimal @db.Decimal(10, 2)
+  id              String    @id @default(cuid())
+  order           Order     @relation(fields: [orderId], references: [id])
+  orderId         String
+  item            Item      @relation(fields: [itemId], references: [id])
+  itemId          String
+  quantity        Int       @default(1)
+  unit_price      Decimal   @db.Decimal(10, 2)
+  discount        Decimal   @default(0) @db.Decimal(10, 2)
+  line_total      Decimal   @db.Decimal(10, 2)
+  // Copied at the moment of sale, so the bill never changes afterwards
+  serial_number   String?
+  warranty_period String? // NONE, 7D, 15D, 1M, 2M, 3M, 6M, 12M (lib/item-text.ts)
+  warranty_until  DateTime? @db.Date // last day covered; null for no warranty
+  item_details    Json? // brand, model, configuration, grade, condition (lib/item-text.ts ItemDetails)
 
   @@index([orderId])
   @@index([itemId])
@@ -208,26 +276,79 @@ model Invoice {
   createdAt DateTime @default(now())
 }
 
+// ─── Money received (sales, credit collections, booking advances) ───
+// Every rupee that comes in is one Payment row, so cash and UPI totals
+// come from one place. A negative amount is money given back (cancelled booking).
+
+model Payment {
+  id        String      @id @default(cuid())
+  order     Order?      @relation(fields: [orderId], references: [id])
+  orderId   String?
+  booking   Booking?    @relation(fields: [bookingId], references: [id])
+  bookingId String?
+  amount    Decimal     @db.Decimal(10, 2)
+  mode      PaymentType // CASH, GPAY or BANK
+  reference String?
+  note      String?
+  date      DateTime    @default(now())
+  createdAt DateTime    @default(now())
+
+  @@index([orderId])
+  @@index([bookingId])
+  @@index([date])
+}
+
+// ─── Advance bookings ────────────────────────────────────
+
+model Booking {
+  id            String        @id @default(cuid())
+  booking_no    String        @unique
+  customer_name String
+  phone         String?
+  description   String
+  item          Item?         @relation(fields: [itemId], references: [id])
+  itemId        String?
+  total_price   Decimal       @db.Decimal(10, 2)
+  due_date      DateTime?
+  status        BookingStatus @default(OPEN)
+  order         Order?        @relation(fields: [orderId], references: [id])
+  orderId       String?       @unique
+  payments      Payment[]
+  notes         String?
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+
+  @@index([status])
+}
+
 // ─── Returns ─────────────────────────────────────────────
 
 model Return {
-  id         String           @id @default(cuid())
-  order      Order            @relation(fields: [orderId], references: [id])
-  orderId    String
-  items      ReturnItem[]
-  reason     String
-  resolution ReturnResolution
-  notes      String?
-  createdAt  DateTime         @default(now())
+  id                 String           @id @default(cuid())
+  order              Order            @relation(fields: [orderId], references: [id])
+  orderId            String
+  items              ReturnItem[]
+  reason             String
+  resolution         ReturnResolution
+  refund_amount      Decimal?         @db.Decimal(10, 2)
+  refund_mode        PaymentType?
+  replacement        Item?            @relation("ReturnReplacement", fields: [replacementItemId], references: [id])
+  replacementItemId  String?
+  replacement_serial String? // serial of the replacement unit when it left the shop
+  serial_note        String? // why a return was accepted although its serial didn't match the bill
+  notes              String?
+  createdAt          DateTime         @default(now())
 }
 
 model ReturnItem {
-  id       String @id @default(cuid())
-  return   Return @relation(fields: [returnId], references: [id])
-  returnId String
-  item     Item   @relation(fields: [itemId], references: [id])
-  itemId   String
-  quantity Int    @default(1)
+  id              String   @id @default(cuid())
+  return          Return   @relation(fields: [returnId], references: [id])
+  returnId        String
+  item            Item     @relation(fields: [itemId], references: [id])
+  itemId          String
+  quantity        Int      @default(1)
+  serial_received String? // serial on the machine brought back
+  serial_matched  Boolean? // null when no serial was checked (quantity items)
 }
 
 // ─── Damage Logs ─────────────────────────────────────────
@@ -236,6 +357,7 @@ model DamageLog {
   id          String            @id @default(cuid())
   item        Item              @relation(fields: [itemId], references: [id])
   itemId      String
+  quantity    Int               @default(1)
   reason      String
   disposition DamageDisposition
   repair_cost Decimal?          @db.Decimal(10, 2)
@@ -249,10 +371,14 @@ model DamageLog {
 model Expense {
   id           String      @id @default(cuid())
   date         DateTime    @default(now()) @db.Date
-  description  String
+  description  String // shown as "Expense name"
+  rate         Decimal?    @db.Decimal(10, 2)
+  quantity     Decimal?    @db.Decimal(10, 2)
   amount       Decimal     @db.Decimal(10, 2)
   payment_type PaymentType @default(CASH)
-  category     String?
+  category     String? // shown as "Nature of expense"
+  paid_by      String? // shown as "Paid through"
+  remark       String?
   createdAt    DateTime    @default(now())
 }
 
@@ -282,11 +408,52 @@ model WorkerAttendance {
 }
 
 model WorkerAdvance {
-  id        String   @id @default(cuid())
-  worker    Worker   @relation(fields: [workerId], references: [id])
-  workerId  String
-  amount    Decimal  @db.Decimal(10, 2)
-  note      String?
-  date      DateTime @default(now()) @db.Date
-  createdAt DateTime @default(now())
+  id           String      @id @default(cuid())
+  worker       Worker      @relation(fields: [workerId], references: [id])
+  workerId     String
+  amount       Decimal     @db.Decimal(10, 2)
+  payment_type PaymentType @default(CASH)
+  note         String?
+  date         DateTime    @default(now()) @db.Date
+  createdAt    DateTime    @default(now())
+}
+
+// ─── Staff logins and the activity log ──────────────────
+// The owner login in .env is the master key and is not stored here.
+
+enum UserRole {
+  OWNER
+  MANAGER
+  STAFF
+}
+
+model User {
+  id              String    @id @default(cuid())
+  name            String
+  username        String    @unique // trimmed, lowercase, a-z 0-9 . _ - only
+  password_hash   String // scrypt, see lib/password.ts
+  role            UserRole  @default(STAFF)
+  active          Boolean   @default(true) // switched-off logins are kept for the history
+  session_version Int       @default(0) // bumped on role, password or active change: logs out everywhere
+  last_login_at   DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+}
+
+model ActivityLog {
+  id          String   @id @default(cuid())
+  at          DateTime @default(now())
+  actor_id    String // "owner" for the .env owner, else User.id; copied, not linked
+  actor_name  String
+  actor_role  String
+  action      String // e.g. sale.create, item.update, login.failed
+  summary     String // plain words, shown in the log
+  entity_type String?
+  entity_id   String?
+  details     Json?
+  ip          String?
+
+  @@index([at])
+  @@index([actor_id, at])
+  @@index([entity_type, entity_id])
 }

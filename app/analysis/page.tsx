@@ -1,244 +1,135 @@
 "use client";
-import { useEffect, useState } from "react";
+import { Fragment, Suspense, useMemo, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import CompanySearch, { type Company } from "@/components/CompanySearch";
+import { EmptyState, Loading, ModeBadge, PageHeader, Panel, Segmented, Stat, cx, fmtDate, rs } from "@/components/ui";
+import { useApi } from "@/components/useApi";
+import { localDateString } from "@/lib/dates";
 
-const rs = (n: number) => "₹" + Number(n).toLocaleString("en-IN");
-
-const TYPE_COLORS: any = {
-  BUYER:  { bg: "#e3f2fd", color: "#1565c0" },
-  SELLER: { bg: "#e8f5e9", color: "#2e7d32" },
-  BOTH:   { bg: "#f3e5f5", color: "#6a1b9a" },
+type Row = {
+  company: Company;
+  purchases: { total: number; credit: number; count: number; items: number; breakdown: { id: string; date: string; cost: number; payment_type: string; items: number; notes: string | null }[] };
+  sales: { total: number; count: number; items: number; cash: number; gpay: number; bank: number; credit: number; due: number; refunds: number; profit: number;
+    breakdown: { id: string; invoice_no: string; date: string; total: number; balance: number; refunds: number; payment_type: string; payment_ref: string | null }[] };
+  net: number;
 };
+type Preset = "month" | "last" | "fy" | "all";
 
-export default function Analysis() {
-  const firstOfMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().slice(0, 10);
-  const todayStr     = new Date().toISOString().slice(0, 10);
+function range(p: Preset): [string, string] {
+  const now = new Date(), y = now.getFullYear(), m = now.getMonth();
+  if (p === "month") return [localDateString(new Date(y, m, 1)), localDateString(now)];
+  if (p === "last") return [localDateString(new Date(y, m - 1, 1)), localDateString(new Date(y, m, 0))];
+  if (p === "fy") return [localDateString(new Date(m >= 3 ? y : y - 1, 3, 1)), localDateString(now)];
+  return ["", ""];
+}
 
-  const [from, setFrom]         = useState(firstOfMonth);
-  const [to, setTo]             = useState(todayStr);
-  const [companies, setCompanies] = useState<any[]>([]);
-  const [companyId, setCompanyId] = useState("");
-  const [data, setData]         = useState<any[]>([]);
-  const [loading, setLoading]   = useState(false);
-  const [expanded, setExpanded] = useState<string | null>(null);
+export default function AnalysisPage() {
+  return <Suspense fallback={<Loading />}><Analysis /></Suspense>;
+}
 
-  useEffect(() => {
-    fetch("/api/companies").then(r => r.json()).then(setCompanies);
-  }, []);
+function Analysis() {
+  // Opened from Companies: /analysis?companyId=...
+  const initialId = useSearchParams().get("companyId") ?? "";
+  const [preset, setPreset] = useState<Preset>(initialId ? "all" : "month");
+  const [company, setCompany] = useState<Company | null>(null);
+  const [companyId, setCompanyId] = useState(initialId);
+  const [open, setOpen] = useState<string | null>(initialId || null);
 
-  async function load() {
-    setLoading(true);
-    const params = new URLSearchParams({ from, to });
-    if (companyId) params.set("companyId", companyId);
-    const res = await fetch("/api/analysis?" + params.toString());
-    setData(await res.json());
-    setLoading(false);
-  }
+  const [from, to] = range(preset);
+  const p = new URLSearchParams();
+  if (from) p.set("from", from);
+  if (to) p.set("to", to);
+  if (companyId) p.set("companyId", companyId);
+  const { data, loading } = useApi<Row[]>("/api/analysis?" + p.toString());
+  const rows = loading ? null : data;
 
-  useEffect(() => { load(); }, [from, to, companyId]);
-
-  // Overall totals
-  const totalPurchased = data.reduce((a, d) => a + d.purchases.total, 0);
-  const totalSold      = data.reduce((a, d) => a + d.sales.total, 0);
-  const totalProfit    = data.reduce((a, d) => a + d.sales.profit, 0);
-  const totalCredit    = data.reduce((a, d) => a + d.sales.credit, 0);
-
-  const inp: React.CSSProperties = { padding: "7px 10px", border: "1px solid #ddd", borderRadius: 7, fontSize: 13, boxSizing: "border-box" };
-  const card: React.CSSProperties = { background: "#fff", border: "1px solid #eee", borderRadius: 12, padding: "1.25rem", marginBottom: "1rem" };
-  const th: React.CSSProperties   = { padding: "8px 12px", fontSize: 12, fontWeight: 600, color: "#555", borderBottom: "1px solid #eee", background: "#fafafa", textAlign: "left" };
-  const td: React.CSSProperties   = { padding: "10px 12px", fontSize: 13, borderBottom: "1px solid #f5f5f5", verticalAlign: "middle" };
+  const totals = useMemo(() => (rows ?? []).reduce((a, r) => ({
+    bought: a.bought + r.purchases.total, sold: a.sold + r.sales.total, due: a.due + r.sales.due, owe: a.owe + r.purchases.credit, profit: a.profit + r.sales.profit,
+  }), { bought: 0, sold: 0, due: 0, owe: 0, profit: 0 }), [rows]);
 
   return (
     <div>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.25rem" }}>
-        <div>
-          <h1 style={{ fontSize: 22, fontWeight: 700, margin: 0 }}>Company analysis</h1>
-          <p style={{ fontSize: 13, color: "#888", margin: "4px 0 0" }}>Purchases and sales per company</p>
-        </div>
-        {/* Filters */}
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <input type="date" value={from} onChange={e => setFrom(e.target.value)} style={{ ...inp, width: 145 }} />
-          <span style={{ fontSize: 13, color: "#888" }}>to</span>
-          <input type="date" value={to} onChange={e => setTo(e.target.value)} style={{ ...inp, width: 145 }} />
-          <select value={companyId} onChange={e => setCompanyId(e.target.value)} style={{ ...inp, minWidth: 180 }}>
-            <option value="">All companies</option>
-            {companies.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-          </select>
+      <PageHeader title="Company analysis" description="What you bought from and sold to each company, and who owes whom." />
+
+      <div className="mb-4 flex flex-wrap items-center gap-3">
+        <Segmented value={preset} onChange={setPreset} ariaLabel="Period"
+          options={[{ value: "month", label: "This month" }, { value: "last", label: "Last month" }, { value: "fy", label: "This financial year" }, { value: "all", label: "All time" }]} />
+        <div className="w-[300px]">
+          <CompanySearch value={companyId} onChange={c => { setCompany(c); setCompanyId(c?.id ?? ""); }} placeholder="All companies (search to filter)" />
         </div>
       </div>
 
-      {/* Overall summary */}
-      <div style={{ display: "flex", gap: 12, marginBottom: "1.5rem", flexWrap: "wrap" }}>
-        {[
-          { label: "Total purchased",  value: rs(totalPurchased), color: "#c62828", bg: "#fdecea" },
-          { label: "Total sold",       value: rs(totalSold),      color: "#2e7d32", bg: "#e8f5e9" },
-          { label: "Total profit",     value: rs(totalProfit),    color: "#6a1b9a", bg: "#f3e5f5" },
-          { label: "Credit pending",   value: rs(totalCredit),    color: "#e65100", bg: "#fff8e1" },
-        ].map(s => (
-          <div key={s.label} style={{ flex: 1, minWidth: 160, background: s.bg, borderRadius: 10, padding: "1rem" }}>
-            <p style={{ fontSize: 12, color: s.color, fontWeight: 600, margin: "0 0 4px" }}>{s.label}</p>
-            <p style={{ fontSize: 20, fontWeight: 700, margin: 0, color: s.color }}>{s.value}</p>
-          </div>
-        ))}
+      <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-5">
+        <Stat label="Bought" value={rs(totals.bought)} />
+        <Stat label="Sold, after returns" value={rs(totals.sold)} />
+        <Stat label="Margin on sales" value={rs(totals.profit)} tone="good" />
+        <Stat label="They owe you" value={rs(totals.due)} tone={totals.due > 0 ? "bad" : "default"} />
+        <Stat label="Bought on credit" value={rs(totals.owe)} tone={totals.owe > 0 ? "warn" : "default"} sub="Purchases marked On credit" />
       </div>
 
-      {loading && <p style={{ color: "#888" }}>Loading...</p>}
-
-      {!loading && !data.length && (
-        <div style={{ ...card, textAlign: "center", padding: "3rem" }}>
-          <p style={{ color: "#888", fontSize: 14 }}>No company activity found for this period.</p>
-          <p style={{ color: "#aaa", fontSize: 13, marginTop: 8 }}>Make sure to select companies in Masters and link them when adding purchases or sales.</p>
-        </div>
-      )}
-
-      {!loading && data.map(d => {
-        const tc  = TYPE_COLORS[d.company.type] || TYPE_COLORS.BOTH;
-        const isOpen = expanded === d.company.id;
-
-        return (
-          <div key={d.company.id} style={card}>
-            {/* Company header */}
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "start", marginBottom: "1rem" }}>
-              <div>
-                <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 4 }}>
-                  <h2 style={{ fontSize: 17, fontWeight: 700, margin: 0 }}>{d.company.name}</h2>
-                  {d.company.short_name && (
-                    <span style={{ fontSize: 12, fontFamily: "monospace", color: "#888" }}>({d.company.short_name})</span>
-                  )}
-                  <span style={{ fontSize: 11, padding: "2px 8px", borderRadius: 20, fontWeight: 600, background: tc.bg, color: tc.color }}>
-                    {d.company.type}
-                  </span>
-                </div>
-                <div style={{ display: "flex", gap: 12, fontSize: 12, color: "#888" }}>
-                  {d.company.gst_number && <span>GST: {d.company.gst_number}</span>}
-                  {d.company.location   && <span>📍 {d.company.location}</span>}
-                  {d.company.phone      && <span>📞 {d.company.phone}</span>}
-                </div>
-              </div>
-              <button onClick={() => setExpanded(isOpen ? null : d.company.id)}
-                style={{ fontSize: 12, padding: "5px 14px", border: "1px solid #ddd", borderRadius: 8, cursor: "pointer", background: "#fff" }}>
-                {isOpen ? "Hide details" : "View details"}
-              </button>
-            </div>
-
-            {/* Quick stats */}
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(160px,1fr))", gap: 10, marginBottom: isOpen ? "1.25rem" : 0 }}>
-              {d.purchases.count > 0 && (
-                <div style={{ background: "#fdecea", borderRadius: 8, padding: "10px 12px" }}>
-                  <p style={{ fontSize: 11, color: "#c62828", fontWeight: 600, margin: "0 0 2px" }}>Purchased from them</p>
-                  <p style={{ fontSize: 16, fontWeight: 700, margin: "0 0 2px", color: "#c62828" }}>{rs(d.purchases.total)}</p>
-                  <p style={{ fontSize: 11, color: "#c62828", margin: 0, opacity: 0.7 }}>{d.purchases.count} purchase(s) · {d.purchases.items} items</p>
-                </div>
-              )}
-              {d.sales.count > 0 && (
-                <div style={{ background: "#e8f5e9", borderRadius: 8, padding: "10px 12px" }}>
-                  <p style={{ fontSize: 11, color: "#2e7d32", fontWeight: 600, margin: "0 0 2px" }}>Sold to them</p>
-                  <p style={{ fontSize: 16, fontWeight: 700, margin: "0 0 2px", color: "#2e7d32" }}>{rs(d.sales.total)}</p>
-                  <p style={{ fontSize: 11, color: "#2e7d32", margin: 0, opacity: 0.7 }}>{d.sales.count} order(s) · {d.sales.items} items</p>
-                </div>
-              )}
-              {d.sales.count > 0 && (
-                <div style={{ background: "#f3e5f5", borderRadius: 8, padding: "10px 12px" }}>
-                  <p style={{ fontSize: 11, color: "#6a1b9a", fontWeight: 600, margin: "0 0 2px" }}>Profit from them</p>
-                  <p style={{ fontSize: 16, fontWeight: 700, margin: "0 0 2px", color: "#6a1b9a" }}>{rs(d.sales.profit)}</p>
-                </div>
-              )}
-              {d.sales.credit > 0 && (
-                <div style={{ background: "#fff8e1", borderRadius: 8, padding: "10px 12px" }}>
-                  <p style={{ fontSize: 11, color: "#e65100", fontWeight: 600, margin: "0 0 2px" }}>Credit pending</p>
-                  <p style={{ fontSize: 16, fontWeight: 700, margin: "0 0 2px", color: "#e65100" }}>{rs(d.sales.credit)}</p>
-                </div>
-              )}
-              <div style={{ background: d.net >= 0 ? "#e8f5e9" : "#fdecea", borderRadius: 8, padding: "10px 12px" }}>
-                <p style={{ fontSize: 11, color: d.net >= 0 ? "#2e7d32" : "#c62828", fontWeight: 600, margin: "0 0 2px" }}>
-                  {d.net >= 0 ? "Net received" : "Net you owe"}
-                </p>
-                <p style={{ fontSize: 16, fontWeight: 700, margin: 0, color: d.net >= 0 ? "#2e7d32" : "#c62828" }}>{rs(Math.abs(d.net))}</p>
-              </div>
-            </div>
-
-            {/* Expanded details */}
-            {isOpen && (
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem" }}>
-                {/* Purchase history */}
-                {d.purchases.count > 0 && (
-                  <div>
-                    <p style={{ fontSize: 13, fontWeight: 600, marginBottom: 8, color: "#c62828" }}>Purchase history</p>
-                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-                      <thead><tr style={{ background: "#fafafa" }}>
-                        <th style={th}>Date</th>
-                        <th style={th}>Items</th>
-                        <th style={{ ...th, textAlign: "right" }}>Amount</th>
-                      </tr></thead>
-                      <tbody>
-                        {d.purchases.breakdown.map((p: any, i: number) => (
-                          <tr key={i}>
-                            <td style={td}>{new Date(p.date).toLocaleDateString("en-IN")}</td>
-                            <td style={td}>{p.items} item(s)</td>
-                            <td style={{ ...td, textAlign: "right", fontWeight: 600, color: "#c62828" }}>{rs(p.cost)}</td>
-                          </tr>
-                        ))}
-                        <tr>
-                          <td colSpan={2} style={{ ...td, fontWeight: 700, textAlign: "right" }}>Total</td>
-                          <td style={{ ...td, fontWeight: 700, textAlign: "right", color: "#c62828" }}>{rs(d.purchases.total)}</td>
-                        </tr>
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {/* Sales history */}
-                {d.sales.count > 0 && (
-                  <div>
-                    <p style={{ fontSize: 13, fontWeight: 600, marginBottom: 8, color: "#2e7d32" }}>Sales history</p>
-                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-                      <thead><tr style={{ background: "#fafafa" }}>
-                        <th style={th}>Invoice</th>
-                        <th style={th}>Date</th>
-                        <th style={th}>Payment</th>
-                        <th style={{ ...th, textAlign: "right" }}>Amount</th>
-                      </tr></thead>
-                      <tbody>
-                        {d.sales.breakdown.map((o: any, i: number) => (
-                          <tr key={i}>
-                            <td style={{ ...td, fontFamily: "monospace", fontSize: 11 }}>{o.invoice_no}</td>
-                            <td style={td}>{new Date(o.date).toLocaleDateString("en-IN")}</td>
-                            <td style={td}>
-                              <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 10, fontWeight: 600,
-                                background: o.payment_type === "CASH" ? "#e8f5e9" : o.payment_type === "GPAY" ? "#e3f2fd" : "#fff8e1",
-                                color:      o.payment_type === "CASH" ? "#2e7d32" : o.payment_type === "GPAY" ? "#1565c0" : "#e65100",
-                              }}>
-                                {o.payment_type}
-                              </span>
-                            </td>
-                            <td style={{ ...td, textAlign: "right", fontWeight: 600, color: "#2e7d32" }}>{rs(o.total)}</td>
-                          </tr>
-                        ))}
-                        <tr>
-                          <td colSpan={3} style={{ ...td, fontWeight: 700, textAlign: "right" }}>Total</td>
-                          <td style={{ ...td, fontWeight: 700, textAlign: "right", color: "#2e7d32" }}>{rs(d.sales.total)}</td>
-                        </tr>
-                      </tbody>
-                    </table>
-                    {/* Payment breakdown */}
-                    <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-                      {[
-                        { label: "Cash",   val: d.sales.cash,   color: "#2e7d32", bg: "#e8f5e9" },
-                        { label: "GPay",   val: d.sales.gpay,   color: "#1565c0", bg: "#e3f2fd" },
-                        { label: "Credit", val: d.sales.credit, color: "#e65100", bg: "#fff8e1" },
-                      ].filter(x => x.val > 0).map(x => (
-                        <div key={x.label} style={{ flex: 1, background: x.bg, borderRadius: 6, padding: "6px 10px" }}>
-                          <p style={{ fontSize: 10, color: x.color, fontWeight: 600, margin: "0 0 2px" }}>{x.label}</p>
-                          <p style={{ fontSize: 13, fontWeight: 700, margin: 0, color: x.color }}>{rs(x.val)}</p>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
+      <Panel flush>
+        {!rows ? <Loading /> : !rows.length ? (
+          <EmptyState title="No company activity in this period">{company ? `Nothing bought from or sold to ${company.name} in this period.` : "Purchases and sales linked to a company show up here."}</EmptyState>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="table min-w-[920px]">
+              <thead><tr><th>Company</th><th className="r">Purchases</th><th className="r">Bought</th><th className="r">Bills</th><th className="r">Sold</th><th className="r">Margin</th><th className="r">They owe</th></tr></thead>
+              <tbody>
+                {rows.map(r => (
+                  <Fragment key={r.company.id}>
+                    <tr className="cursor-pointer" onClick={() => setOpen(open === r.company.id ? null : r.company.id)} aria-expanded={open === r.company.id}>
+                      <td><div className="font-semibold">{r.company.name}</div>{r.company.location && <div className="text-[12px] text-muted">{r.company.location}</div>}</td>
+                      <td className="r num text-ink-soft">{r.purchases.count ? `${r.purchases.count} (${r.purchases.items} units)` : "—"}</td>
+                      <td className="r num">{r.purchases.total ? rs(r.purchases.total) : "—"}{r.purchases.credit > 0 && <div className="text-[11.5px] text-warn">{rs(r.purchases.credit)} on credit</div>}</td>
+                      <td className="r num text-ink-soft">{r.sales.count ? `${r.sales.count} (${r.sales.items} units)` : "—"}</td>
+                      <td className="r num">{r.sales.total ? rs(r.sales.total) : "—"}</td>
+                      <td className={cx("r num", r.sales.profit < 0 ? "text-danger" : "text-leaf")}>{r.sales.count ? rs(r.sales.profit) : "—"}</td>
+                      <td className={cx("r num font-semibold", r.sales.due > 0 ? "text-danger" : "text-muted")}>{r.sales.due > 0 ? rs(r.sales.due) : "—"}</td>
+                    </tr>
+                    {open === r.company.id && (
+                      <tr>
+                        <td colSpan={7} className="bg-paper/60 !p-0">
+                          <div className="grid gap-4 p-4 lg:grid-cols-2">
+                            <div className="rounded-[8px] border border-line bg-white">
+                              <p className="border-b border-line-soft px-3 py-2 font-semibold">Purchases</p>
+                              {!r.purchases.breakdown.length ? <p className="px-3 py-3 text-muted">None in this period.</p> : (
+                                <table className="table"><tbody>
+                                  {r.purchases.breakdown.map(p => (
+                                    <tr key={p.id}><td>{fmtDate(p.date)}<div className="text-[12px] text-muted">{p.items} units{p.notes ? `, ${p.notes}` : ""}</div></td><td><ModeBadge mode={p.payment_type} /></td><td className="r num">{rs(p.cost)}</td></tr>
+                                  ))}
+                                </tbody></table>
+                              )}
+                            </div>
+                            <div className="rounded-[8px] border border-line bg-white">
+                              <p className="border-b border-line-soft px-3 py-2 font-semibold">Bills</p>
+                              {!r.sales.breakdown.length ? <p className="px-3 py-3 text-muted">None in this period.</p> : (
+                                <table className="table"><tbody>
+                                  {r.sales.breakdown.map(o => (
+                                    <tr key={o.id}>
+                                      <td><span className="num font-semibold">{o.invoice_no}</span><div className="text-[12px] text-muted">{fmtDate(o.date)}</div></td>
+                                      <td><ModeBadge mode={o.payment_type} /></td>
+                                      <td className="r num">{rs(o.total)}{o.balance > 0 && <div className="text-[12px] text-danger">{rs(o.balance)} due</div>}{o.refunds > 0 && <div className="text-[12px] text-muted">{rs(o.refunds)} refunded</div>}</td>
+                                    </tr>
+                                  ))}
+                                </tbody></table>
+                              )}
+                              {r.sales.count > 0 && (
+                                <p className="border-t border-line-soft px-3 py-2 text-[12.5px] text-muted">
+                                  Cash {rs(r.sales.cash)}, UPI {rs(r.sales.gpay)}, bank {rs(r.sales.bank)}, credit {rs(r.sales.credit)}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                ))}
+              </tbody>
+            </table>
           </div>
-        );
-      })}
+        )}
+      </Panel>
     </div>
   );
 }

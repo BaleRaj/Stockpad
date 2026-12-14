@@ -1,104 +1,82 @@
 // app/api/analysis/route.ts
-// Returns company-wise purchase and sale summary
+// Company-wise purchases and sales for a date range.
 
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/lib/db";
+import { isDateString, localDayRange } from "@/lib/dates";
+import { orderMoney, round2 } from "@/lib/money";
+import { ORDER_INCLUDE, orderProfit } from "@/lib/orders";
+import { purchaseDue } from "@/lib/purchases";
+import { withAuth } from "@/lib/require-auth";
 
-export async function GET(req: NextRequest) {
-  const { searchParams } = new URL(req.url);
-  const from      = searchParams.get("from");
-  const to        = searchParams.get("to");
-  const companyId = searchParams.get("companyId");
+async function handleGET(req: NextRequest) {
+  const sp = req.nextUrl.searchParams;
+  const from = sp.get("from"), to = sp.get("to"), companyId = sp.get("companyId");
 
-  const dateFilter = (field: string) => ({
-    ...(from ? { gte: new Date(from + "T00:00:00.000Z") } : {}),
-    ...(to   ? { lte: new Date(to   + "T23:59:59.999Z") } : {}),
-  });
+  const range = {
+    ...(isDateString(from) ? { gte: localDayRange(from).gte } : {}),
+    ...(isDateString(to) ? { lt: localDayRange(to).lt } : {}),
+  };
+  const hasRange = Object.keys(range).length > 0;
 
-  // Get all companies
-  const companies = await db.company.findMany({
-    where:   companyId ? { id: companyId } : {},
-    orderBy: { name: "asc" },
-  });
+  const [companies, purchases, orders] = await Promise.all([
+    db.company.findMany({ where: companyId ? { id: companyId } : {}, orderBy: { name: "asc" } }),
+    db.bulkPurchase.findMany({
+      where:   { companyId: companyId ? companyId : { not: null }, ...(hasRange ? { date: range } : {}) },
+      include: { items: { select: { quantity: true } }, payments: { select: { amount: true } } },
+      orderBy: { date: "desc" },
+    }),
+    db.order.findMany({
+      where:   { companyId: companyId ? companyId : { not: null }, ...(hasRange ? { createdAt: range } : {}) },
+      include: ORDER_INCLUDE,
+      orderBy: { createdAt: "desc" },
+    }),
+  ]);
 
-  // Get all bulk purchases linked to companies
-  const purchases = await db.bulkPurchase.findMany({
-    where: {
-      companyId: { not: null },
-      ...(companyId ? { companyId } : {}),
-      ...(from || to ? { date: dateFilter("date") } : {}),
-    },
-    include: { items: true, company: true },
-  });
-
-  // Get all orders linked to companies
-  const orders = await db.order.findMany({
-    where: {
-      companyId: { not: null },
-      ...(companyId ? { companyId } : {}),
-      ...(from || to ? { createdAt: dateFilter("createdAt") } : {}),
-    },
-    include: {
-      order_items: { include: { item: true } },
-      company:     true,
-      customer:    true,
-    },
-  });
-
-  // Build per-company summary
   const summary = companies.map(company => {
     const compPurchases = purchases.filter(p => p.companyId === company.id);
-    const compOrders    = orders.filter(o => o.companyId === company.id);
+    const compOrders = orders.filter(o => o.companyId === company.id);
+    const money = compOrders.map(o => ({ o, m: orderMoney(o) }));
 
-    const totalPurchased   = compPurchases.reduce((a, p) => a + Number(p.total_cost), 0);
-    const itemsPurchased   = compPurchases.reduce((a, p) => a + p.items.length, 0);
-
-    const totalSold        = compOrders.reduce((a, o) => a + Number(o.total), 0);
-    const itemsSold        = compOrders.reduce((a, o) => a + o.order_items.reduce((b, li) => b + li.quantity, 0), 0);
-
-    const cashSales        = compOrders.filter(o => o.payment_type === "CASH").reduce((a, o) => a + Number(o.total), 0);
-    const gpaySales        = compOrders.filter(o => o.payment_type === "GPAY").reduce((a, o) => a + Number(o.total), 0);
-    const creditSales      = compOrders.filter(o => o.payment_type === "CREDIT").reduce((a, o) => a + Number(o.total), 0);
-
-    const profit           = compOrders.reduce((a, o) =>
-      a + o.order_items.reduce((b, li) =>
-        b + (Number(li.unit_price) - Number(li.item.cost_price)) * li.quantity, 0), 0);
+    const totalPurchased = round2(compPurchases.reduce((a, p) => a + Number(p.total_cost), 0));
+    // Still owed to this supplier: credit purchases less what has been paid since
+    const purchaseCredit = round2(compPurchases.reduce((a, p) => a + purchaseDue(p).due, 0));
+    const totalSold = round2(money.reduce((a, x) => a + x.m.total - x.m.refunds, 0));
+    const byType = (t: string) => round2(compOrders.filter(o => o.payment_type === t).reduce((a, o) => a + Number(o.total), 0));
 
     return {
       company,
       purchases: {
-        total:     totalPurchased,
-        count:     compPurchases.length,
-        items:     itemsPurchased,
+        total:  totalPurchased,
+        credit: purchaseCredit,
+        count:  compPurchases.length,
+        items:  compPurchases.reduce((a, p) => a + p.items.reduce((b, i) => b + i.quantity, 0), 0),
         breakdown: compPurchases.map(p => ({
-          date:  p.date,
-          cost:  Number(p.total_cost),
-          items: p.items.length,
-          notes: p.notes,
+          id: p.id, date: p.date, cost: Number(p.total_cost), payment_type: p.payment_type,
+          items: p.items.reduce((b, i) => b + i.quantity, 0), notes: p.notes,
         })),
       },
       sales: {
-        total:       totalSold,
-        count:       compOrders.length,
-        items:       itemsSold,
-        cash:        cashSales,
-        gpay:        gpaySales,
-        credit:      creditSales,
-        profit,
-        breakdown: compOrders.map(o => ({
-          invoice_no:   o.invoice_no,
-          date:         o.createdAt,
-          total:        Number(o.total),
-          payment_type: o.payment_type,
-          payment_ref:  o.payment_ref,
+        total:   totalSold,
+        count:   compOrders.length,
+        items:   compOrders.reduce((a, o) => a + o.order_items.reduce((b, li) => b + li.quantity, 0), 0),
+        cash:    byType("CASH"),
+        gpay:    byType("GPAY"),
+        bank:    byType("BANK"),
+        credit:  byType("CREDIT"),
+        due:     round2(money.reduce((a, x) => a + x.m.balance, 0)),
+        refunds: round2(money.reduce((a, x) => a + x.m.refunds, 0)),
+        profit:  round2(compOrders.reduce((a, o) => a + orderProfit(o), 0)),
+        breakdown: money.map(({ o, m }) => ({
+          id: o.id, invoice_no: o.invoice_no, date: o.createdAt, total: m.total, balance: m.balance,
+          refunds: m.refunds, payment_type: o.payment_type, payment_ref: o.payment_ref,
         })),
       },
-      net: totalSold - totalPurchased, // positive = we made money, negative = we owe them
+      net: round2(totalSold - totalPurchased), // positive = sold more to them than bought from them
     };
   });
 
-  // Filter out companies with no activity
-  const active = summary.filter(s => s.purchases.count > 0 || s.sales.count > 0);
-
-  return NextResponse.json(active);
+  return NextResponse.json(summary.filter(s => s.purchases.count > 0 || s.sales.count > 0));
 }
+
+export const GET = withAuth(handleGET, "money");

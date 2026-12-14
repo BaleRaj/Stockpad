@@ -1,20 +1,26 @@
 {
-  "name": "nextjs-base",
+  "name": "stockpad",
   "version": "0.1.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "backup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/backup.ps1",
+    "hash-password": "node scripts/hash-password.mjs",
+    "new-secret": "node scripts/new-secret.mjs",
+    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --import ./tests/unit/resolve-ts.mjs --test \"tests/unit/*.test.mjs\"",
+    "test:e2e": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/e2e.mjs",
+    "test:users": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/users.mjs",
+    "test:browser": "node tests/browser.mjs",
+    "test:security": "node tests/security.mjs"
   },
   "dependencies": {
     "@prisma/client": "^5.22.0",
-    "@react-pdf/renderer": "^4.5.1",
     "bwip-js": "^4.9.2",
-    "next": "16.2.4",
-    "next-auth": "^4.24.14",
-    "pg": "^8.20.0",
+    "next": "16.5.1",
+    "next-auth": "^4.24.15",
     "prisma": "^5.22.0",
     "react": "19.2.4",
     "react-dom": "19.2.4",
@@ -22,13 +28,11 @@
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
-    "@types/bwip-js": "^3.2.3",
     "@types/node": "^20",
-    "@types/pg": "^8.20.0",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "eslint": "^9",
-    "eslint-config-next": "16.2.4",
+    "eslint-config-next": "16.5.1",
     "tailwindcss": "^4",
     "typescript": "^5"
   }

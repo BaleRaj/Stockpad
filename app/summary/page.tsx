@@ -1,240 +1,204 @@
 "use client";
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import Link from "next/link";
+import { EmptyState, Loading, ModeBadge, PageHeader, Panel, Stat, cx, fmtDate, rs } from "@/components/ui";
+import { IconPrinter } from "@/components/icons";
+import { useApi } from "@/components/useApi";
+import { localDateString } from "@/lib/dates";
+import { MODE_LABEL } from "@/lib/money";
 
-const rs    = (n: number) => "₹" + Number(n).toLocaleString("en-IN");
-const today = () => new Date().toISOString().slice(0, 10);
+type ModeMap = { CASH: number; GPAY: number; BANK: number };
+type Summary = {
+  date: string;
+  sales: { count: number; total: number; gst: number; byType: Record<string, number>; creditGivenToday: number;
+    orders: { id: string; invoice_no: string; customer: string; payment_type: string; total: number; balance: number; createdAt: string }[] };
+  received: { byMode: ModeMap; total: number; rows: { id: string; amount: number; mode: string; note: string | null; reference: string | null; against: string }[] };
+  out: { expenses: ModeMap; purchases: ModeMap; advances: ModeMap; refunds: ModeMap };
+  expenses: { total: number; byNature: Record<string, number>; rows: { id: string; description: string; amount: string; payment_type: string; category: string | null; paid_by: string | null }[] };
+  purchases: { total: number; onCredit: number; rows: { id: string; supplier: string; total: number; payment_type: string; units: number; buyback: boolean }[];
+    supplierPayments: { id: string; supplier: string; amount: number; mode: string; purchaseDate: string; reference: string | null }[] };
+  advances: { id: string; worker: string; amount: number; payment_type: string; note: string | null }[];
+  refunds: { id: string; invoice_no: string; customer: string; amount: number; mode: string | null }[];
+  closing: ModeMap;
+  profit: { sales: number; afterExpenses: number };
+  outstanding: number;
+  workers: { present: { id: string; name: string; role: string | null; daily_wage: number }[]; absent: { id: string; name: string }[]; unmarked: number; wagesEarned: number };
+};
 
-export default function Summary() {
-  const [date, setDate]         = useState(today());
-  const [orders, setOrders]     = useState<any[]>([]);
-  const [expenses, setExpenses] = useState<any[]>([]);
-  const [workers, setWorkers]   = useState<any[]>([]);
-  const [attendance, setAttendance] = useState<any[]>([]);
-  const [loading, setLoading]   = useState(true);
+const MODES = ["CASH", "GPAY", "BANK"] as const;
+const sum = (m: ModeMap) => m.CASH + m.GPAY + m.BANK;
 
-  async function load() {
-    setLoading(true);
-    const [oRes, eRes, wRes, aRes] = await Promise.all([
-      fetch("/api/orders"),
-      fetch(`/api/expenses?date=${date}`),
-      fetch("/api/workers"),
-      fetch(`/api/attendance?date=${date}`),
-    ]);
-    const [allOrders, exp, w, att] = await Promise.all([oRes.json(), eRes.json(), wRes.json(), aRes.json()]);
+function shift(date: string, days: number) {
+  const d = new Date(date + "T12:00:00"); d.setDate(d.getDate() + days); return localDateString(d);
+}
 
-    // Filter orders for selected date
-    const dayOrders = allOrders.filter((o: any) =>
-      new Date(o.createdAt).toISOString().slice(0, 10) === date
-    );
+export default function DayClosing() {
+  const [date, setDate] = useState(localDateString());
+  const today = localDateString();
 
-    setOrders(dayOrders);
-    setExpenses(exp);
-    setWorkers(w);
-    setAttendance(att);
-    setLoading(false);
-  }
+  const { data: s, loading } = useApi<Summary>(`/api/summary?date=${date}`);
 
-  useEffect(() => { load(); }, [date]);
-
-  // ── Sales calculations ──────────────────────────────────
-  const cashSales   = orders.filter(o => o.payment_type === "CASH").reduce((a, o) => a + Number(o.total), 0);
-  const gpaySales   = orders.filter(o => o.payment_type === "GPAY").reduce((a, o) => a + Number(o.total), 0);
-  const creditSales = orders.filter(o => o.payment_type === "CREDIT").reduce((a, o) => a + Number(o.total), 0);
-  const totalSales  = cashSales + gpaySales + creditSales;
-  const totalProfit = orders.reduce((a, o) =>
-    a + (o.order_items || []).reduce((b: number, li: any) =>
-      b + (Number(li.unit_price) - Number(li.item?.cost_price)) * li.quantity, 0), 0);
-
-  // ── Expense calculations ────────────────────────────────
-  const cashExp  = expenses.filter(e => e.payment_type === "CASH").reduce((a, e) => a + Number(e.amount), 0);
-  const gpayExp  = expenses.filter(e => e.payment_type === "GPAY").reduce((a, e) => a + Number(e.amount), 0);
-  const totalExp = cashExp + gpayExp;
-
-  // ── Cash in hand ────────────────────────────────────────
-  const cashInHand = cashSales - cashExp;
-  const gpayNet    = gpaySales - gpayExp;
-
-  // ── Attendance ──────────────────────────────────────────
-  function getStatus(workerId: string) {
-    const rec = attendance.find((a: any) => a.workerId === workerId);
-    if (!rec) return "unmarked";
-    return rec.present ? "present" : "absent";
-  }
-  const presentWorkers = workers.filter(w => getStatus(w.id) === "present");
-  const absentWorkers  = workers.filter(w => getStatus(w.id) === "absent");
-
-  const card: React.CSSProperties   = { background: "#fff", border: "1px solid #eee", borderRadius: 12, padding: "1.25rem", marginBottom: "1rem" };
-  const statCard = (label: string, value: string, sub: string, color: string, bg: string) => (
-    <div style={{ background: bg, borderRadius: 10, padding: "1rem", flex: 1, minWidth: 0 }}>
-      <p style={{ fontSize: 12, color, margin: "0 0 4px", fontWeight: 600 }}>{label}</p>
-      <p style={{ fontSize: 20, fontWeight: 700, margin: "0 0 2px", color }}>{value}</p>
-      {sub && <p style={{ fontSize: 11, color, margin: 0, opacity: 0.7 }}>{sub}</p>}
-    </div>
-  );
+  const ledger: { label: string; values: ModeMap; sign: 1 | -1; href?: string }[] = s ? [
+    { label: "Money received", values: s.received.byMode, sign: 1 },
+    { label: "Expenses", values: s.out.expenses, sign: -1, href: "/expenses" },
+    { label: "Paid to suppliers", values: s.out.purchases, sign: -1, href: "/purchase" },
+    { label: "Staff advances", values: s.out.advances, sign: -1, href: "/expenses" },
+    { label: "Refunds to customers", values: s.out.refunds, sign: -1, href: "/returns" },
+  ] : [];
 
   return (
     <div>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "1.25rem" }}>
-        <div>
-          <h1 style={{ fontSize: 22, fontWeight: 700, margin: 0 }}>Day summary</h1>
-          <p style={{ fontSize: 13, color: "#888", margin: "4px 0 0" }}>Complete overview of your day</p>
-        </div>
-        <input type="date" value={date} onChange={e => setDate(e.target.value)}
-          style={{ padding: "7px 10px", border: "1px solid #ddd", borderRadius: 7, fontSize: 13 }} />
+      <PageHeader title="Day closing" description="Count the cash drawer against this. UPI and bank should match your statement for the day."
+        actions={<button className="btn btn-outline print:hidden" onClick={() => window.print()}><IconPrinter size={16} /> Print</button>} />
+
+      <div className="mb-5 flex flex-wrap items-center gap-2 print:hidden">
+        <button className="btn btn-outline btn-sm" onClick={() => setDate(d => shift(d, -1))}>Previous day</button>
+        <input type="date" className="input w-[160px]" aria-label="Date" value={date} max={today} onChange={e => e.target.value && setDate(e.target.value)} />
+        <button className="btn btn-outline btn-sm" disabled={date >= today} onClick={() => setDate(d => shift(d, 1))}>Next day</button>
+        {date !== today && <button className="btn btn-ghost btn-sm" onClick={() => setDate(today)}>Today</button>}
       </div>
+      <p className="mb-4 hidden font-display text-[16px] print:block">{fmtDate(date)}</p>
 
-      {loading ? <p style={{ color: "#888" }}>Loading...</p> : <>
+      {!s ? <Loading /> : (
+        <div className={cx("space-y-5 transition-opacity", loading && "opacity-60")} aria-busy={loading}>
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <Stat label="Sales billed" value={rs(s.sales.total)} sub={`${s.sales.count} bill${s.sales.count === 1 ? "" : "s"}${s.sales.gst ? `, GST ${rs(s.sales.gst)}` : ""}, before returns`} />
+            <Stat label="Margin on sales" value={rs(s.profit.sales)} tone={s.profit.sales >= 0 ? "good" : "bad"} />
+            <Stat label="Profit after expenses" value={rs(s.profit.afterExpenses)} tone={s.profit.afterExpenses >= 0 ? "good" : "bad"} sub="Margin minus today's expenses" />
+            <Stat label="Credit given today" value={rs(s.sales.creditGivenToday)} tone={s.sales.creditGivenToday > 0 ? "warn" : "default"} sub={<>Total owed to you: <Link className="underline" href="/orders?view=due">{rs(s.outstanding)}</Link></>} />
+          </div>
 
-        {/* ── Cash position ── */}
-        <div style={{ display: "flex", gap: 12, marginBottom: "1rem", flexWrap: "wrap" }}>
-          {statCard("💵 Cash in hand", rs(cashInHand), `Sales ${rs(cashSales)} − Expenses ${rs(cashExp)}`, cashInHand >= 0 ? "#2e7d32" : "#c62828", cashInHand >= 0 ? "#e8f5e9" : "#fdecea")}
-          {statCard("📱 GPay net", rs(gpayNet), `Received ${rs(gpaySales)} − Paid ${rs(gpayExp)}`, "#1565c0", "#e3f2fd")}
-          {statCard("🔖 Credit outstanding", rs(creditSales), `${orders.filter(o => o.payment_type === "CREDIT").length} order(s)`, "#e65100", "#fff8e1")}
-          {statCard("📈 Profit today", rs(totalProfit), `From ${orders.length} sale(s)`, "#6a1b9a", "#f3e5f5")}
-        </div>
-
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1rem" }}>
-
-          {/* ── Sales breakdown ── */}
-          <div style={card}>
-            <h2 style={{ fontSize: 15, fontWeight: 600, marginBottom: "0.75rem" }}>Sales — {date}</h2>
-            {!orders.length
-              ? <p style={{ fontSize: 13, color: "#888" }}>No sales today</p>
-              : <>
-                <div style={{ display: "flex", gap: 8, marginBottom: "0.75rem" }}>
-                  {[
-                    { label: "Cash",   value: cashSales,   color: "#2e7d32", bg: "#e8f5e9" },
-                    { label: "GPay",   value: gpaySales,   color: "#1565c0", bg: "#e3f2fd" },
-                    { label: "Credit", value: creditSales, color: "#e65100", bg: "#fff8e1" },
-                  ].map(s => (
-                    <div key={s.label} style={{ flex: 1, background: s.bg, borderRadius: 8, padding: "8px 10px" }}>
-                      <p style={{ fontSize: 11, color: s.color, fontWeight: 600, margin: "0 0 2px" }}>{s.label}</p>
-                      <p style={{ fontSize: 15, fontWeight: 700, margin: 0, color: s.color }}>{rs(s.value)}</p>
-                    </div>
-                  ))}
-                </div>
-                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
-                  <thead><tr style={{ background: "#fafafa" }}>
-                    <th style={{ padding: "6px 8px", textAlign: "left", color: "#555" }}>Invoice</th>
-                    <th style={{ padding: "6px 8px", textAlign: "left", color: "#555" }}>Customer</th>
-                    <th style={{ padding: "6px 8px", textAlign: "left", color: "#555" }}>Payment</th>
-                    <th style={{ padding: "6px 8px", textAlign: "right", color: "#555" }}>Amount</th>
-                  </tr></thead>
-                  <tbody>
-                    {orders.map(o => (
-                      <tr key={o.id} style={{ borderBottom: "1px solid #f5f5f5" }}>
-                        <td style={{ padding: "6px 8px", fontFamily: "monospace" }}>{o.invoice_no}</td>
-                        <td style={{ padding: "6px 8px" }}>{o.customer?.name}</td>
-                        <td style={{ padding: "6px 8px" }}>
-                          <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 10, fontWeight: 600, background: o.payment_type === "CASH" ? "#e8f5e9" : o.payment_type === "GPAY" ? "#e3f2fd" : "#fff8e1", color: o.payment_type === "CASH" ? "#2e7d32" : o.payment_type === "GPAY" ? "#1565c0" : "#e65100" }}>
-                            {o.payment_type}
-                          </span>
+          <Panel flush title="Money in and out">
+            <div className="overflow-x-auto">
+              <table className="table min-w-[640px]">
+                <thead><tr><th />{MODES.map(m => <th key={m} className="r">{MODE_LABEL[m]}</th>)}<th className="r">Total</th></tr></thead>
+                <tbody>
+                  {ledger.map(row => (
+                    <tr key={row.label}>
+                      <td className="font-medium">{row.label}</td>
+                      {MODES.map(m => (
+                        <td key={m} className={cx("r num", row.values[m] === 0 ? "text-muted" : row.sign < 0 ? "text-danger" : "text-leaf")}>
+                          {row.values[m] === 0 ? "—" : `${row.sign < 0 ? "− " : "+ "}${rs(row.values[m])}`}
                         </td>
-                        <td style={{ padding: "6px 8px", textAlign: "right", fontWeight: 600 }}>{rs(Number(o.total))}</td>
+                      ))}
+                      <td className="r num font-semibold">{sum(row.values) === 0 ? "—" : `${row.sign < 0 ? "− " : "+ "}${rs(sum(row.values))}`}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                <tfoot>
+                  <tr className="bg-paper">
+                    <td className="font-display text-[15px] font-semibold">Net for the day</td>
+                    {MODES.map(m => (
+                      <td key={m} className={cx("r num text-[17px] font-semibold", s.closing[m] < 0 && "text-danger")}>{rs(s.closing[m])}</td>
+                    ))}
+                    <td className={cx("r num text-[17px] font-semibold", sum(s.closing) < 0 && "text-danger")}>{rs(sum(s.closing))}</td>
+                  </tr>
+                </tfoot>
+              </table>
+            </div>
+            <p className="border-t border-line-soft px-4 py-2.5 text-[12.5px] text-muted">
+              Cash column: add this to your opening cash to get what should be in the drawer. Purchases on credit ({rs(s.purchases.onCredit)}) and salary not yet paid are not deducted.
+            </p>
+          </Panel>
+
+          <div className="grid gap-5 lg:grid-cols-2">
+            <Panel flush title={`Bills (${s.sales.count})`}>
+              {!s.sales.orders.length ? <EmptyState title="No sales on this day" /> : (
+                <table className="table">
+                  <tbody>
+                    {s.sales.orders.map(o => (
+                      <tr key={o.id}>
+                        <td><div className="num font-semibold">{o.invoice_no}</div><div className="text-[12px] text-muted">{o.customer}</div></td>
+                        <td><ModeBadge mode={o.payment_type} /></td>
+                        <td className="r num font-semibold">{rs(o.total)}{o.balance > 0 && <div className="text-[12px] font-normal text-danger">{rs(o.balance)} due</div>}</td>
                       </tr>
                     ))}
-                    <tr>
-                      <td colSpan={3} style={{ padding: "8px", textAlign: "right", fontWeight: 700 }}>Total</td>
-                      <td style={{ padding: "8px", textAlign: "right", fontWeight: 700, fontSize: 14 }}>{rs(totalSales)}</td>
-                    </tr>
                   </tbody>
                 </table>
-              </>
-            }
-          </div>
+              )}
+            </Panel>
 
-          {/* ── Right column ── */}
-          <div>
-            {/* Expenses */}
-            <div style={card}>
-              <h2 style={{ fontSize: 15, fontWeight: 600, marginBottom: "0.75rem" }}>Expenses — {date}</h2>
-              {!expenses.length
-                ? <p style={{ fontSize: 13, color: "#888" }}>No expenses today</p>
-                : <>
-                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, marginBottom: 8 }}>
-                    <tbody>
-                      {expenses.map(e => (
-                        <tr key={e.id} style={{ borderBottom: "1px solid #f5f5f5" }}>
-                          <td style={{ padding: "6px 8px" }}>{e.description}</td>
-                          <td style={{ padding: "6px 8px" }}>
-                            <span style={{ fontSize: 10, padding: "1px 6px", borderRadius: 10, fontWeight: 600, background: e.payment_type === "CASH" ? "#e8f5e9" : "#e3f2fd", color: e.payment_type === "CASH" ? "#2e7d32" : "#1565c0" }}>
-                              {e.payment_type}
-                            </span>
-                          </td>
-                          <td style={{ padding: "6px 8px", textAlign: "right", color: "#c62828", fontWeight: 600 }}>{rs(Number(e.amount))}</td>
-                        </tr>
-                      ))}
-                      <tr>
-                        <td colSpan={2} style={{ padding: "8px", textAlign: "right", fontWeight: 700 }}>Total</td>
-                        <td style={{ padding: "8px", textAlign: "right", fontWeight: 700, color: "#c62828" }}>{rs(totalExp)}</td>
+            <Panel flush title={`Money received (${s.received.rows.length})`}>
+              {!s.received.rows.length ? <EmptyState title="Nothing received on this day" /> : (
+                <table className="table">
+                  <tbody>
+                    {s.received.rows.map(p => (
+                      <tr key={p.id}>
+                        <td><div>{p.against || "—"}</div><div className="text-[12px] text-muted">{[p.note, p.reference && `ref ${p.reference}`].filter(Boolean).join(", ")}</div></td>
+                        <td><ModeBadge mode={p.mode} /></td>
+                        <td className={cx("r num font-semibold", p.amount < 0 && "text-danger")}>{rs(p.amount)}</td>
                       </tr>
-                    </tbody>
-                  </table>
-                </>
-              }
-            </div>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </Panel>
 
-            {/* Worker attendance */}
-            <div style={card}>
-              <h2 style={{ fontSize: 15, fontWeight: 600, marginBottom: "0.75rem" }}>Workers — {date}</h2>
-              {!workers.length
-                ? <p style={{ fontSize: 13, color: "#888" }}>No workers added</p>
-                : <>
-                  {presentWorkers.length > 0 && (
-                    <div style={{ marginBottom: 8 }}>
-                      <p style={{ fontSize: 12, fontWeight: 600, color: "#2e7d32", marginBottom: 4 }}>Present ({presentWorkers.length})</p>
-                      {presentWorkers.map(w => (
-                        <div key={w.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 13, padding: "4px 0", borderBottom: "1px solid #f5f5f5" }}>
-                          <span>{w.name}{w.role ? ` · ${w.role}` : ""}</span>
-                          {w.daily_wage && <span style={{ color: "#2e7d32", fontWeight: 600 }}>{rs(Number(w.daily_wage))}</span>}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  {absentWorkers.length > 0 && (
-                    <div>
-                      <p style={{ fontSize: 12, fontWeight: 600, color: "#c62828", marginBottom: 4 }}>Absent ({absentWorkers.length})</p>
-                      {absentWorkers.map(w => (
-                        <div key={w.id} style={{ fontSize: 13, padding: "4px 0", color: "#c62828", borderBottom: "1px solid #f5f5f5" }}>
-                          {w.name}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                  {presentWorkers.length > 0 && (
-                    <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid #eee", display: "flex", justifyContent: "space-between", fontSize: 13, fontWeight: 600 }}>
-                      <span>Total wages today</span>
-                      <span>{rs(presentWorkers.reduce((a, w) => a + Number(w.daily_wage || 0), 0))}</span>
-                    </div>
-                  )}
-                </>
-              }
-            </div>
-          </div>
-        </div>
+            <Panel flush title={`Expenses (${rs(s.expenses.total)})`}>
+              {!s.expenses.rows.length ? <EmptyState title="No expenses on this day" /> : (
+                <table className="table">
+                  <tbody>
+                    {s.expenses.rows.map(e => (
+                      <tr key={e.id}>
+                        <td><div className="font-medium">{e.description}</div><div className="text-[12px] text-muted">{[e.category, e.paid_by && `paid through ${e.paid_by}`].filter(Boolean).join(", ")}</div></td>
+                        <td><ModeBadge mode={e.payment_type} /></td>
+                        <td className="r num font-semibold">{rs(e.amount)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </Panel>
 
-        {/* ── Day closing summary ── */}
-        <div style={{ background: "#000", borderRadius: 12, padding: "1.25rem", color: "#fff" }}>
-          <h2 style={{ fontSize: 15, fontWeight: 600, marginBottom: "1rem", color: "#fff" }}>Day closing — {date}</h2>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px,1fr))", gap: 12 }}>
-            {[
-              { label: "Total sales",       value: rs(totalSales)  },
-              { label: "Total expenses",    value: rs(totalExp)    },
-              { label: "Cash in hand",      value: rs(cashInHand)  },
-              { label: "GPay received",     value: rs(gpaySales)   },
-              { label: "Credit pending",    value: rs(creditSales) },
-              { label: "Net profit",        value: rs(totalProfit) },
-              { label: "Workers present", value: String(presentWorkers.length) },
-              { label: "Total wages",       value: rs(presentWorkers.reduce((a, w) => a + Number(w.daily_wage || 0), 0)) },
-            ].map(s => (
-              <div key={s.label} style={{ background: "rgba(255,255,255,0.08)", borderRadius: 8, padding: "10px 12px" }}>
-                <p style={{ fontSize: 11, color: "rgba(255,255,255,0.6)", margin: "0 0 4px" }}>{s.label}</p>
-                <p style={{ fontSize: 16, fontWeight: 700, margin: 0, color: "#fff" }}>{s.value}</p>
-              </div>
-            ))}
+            <Panel flush title={`Purchases (${rs(s.purchases.total)})`}>
+              {!s.purchases.rows.length && !s.purchases.supplierPayments.length && !s.advances.length && !s.refunds.length ? <EmptyState title="No purchases, advances or refunds" /> : (
+                <table className="table">
+                  <tbody>
+                    {s.purchases.rows.map(p => (
+                      <tr key={p.id}>
+                        <td><div className="font-medium">{p.supplier}</div><div className="text-[12px] text-muted">{p.buyback ? "Buyback" : "Stock purchase"}, {p.units} unit{p.units === 1 ? "" : "s"}</div></td>
+                        <td><ModeBadge mode={p.payment_type} /></td>
+                        <td className="r num font-semibold">{rs(p.total)}</td>
+                      </tr>
+                    ))}
+                    {s.purchases.supplierPayments.map(p => (
+                      <tr key={p.id}>
+                        <td><div className="font-medium">Paid to {p.supplier}</div><div className="text-[12px] text-muted">For the credit purchase of {fmtDate(p.purchaseDate)}{p.reference ? `, ref ${p.reference}` : ""}</div></td>
+                        <td><ModeBadge mode={p.mode} /></td>
+                        <td className="r num font-semibold">{rs(p.amount)}</td>
+                      </tr>
+                    ))}
+                    {s.advances.map(a => (
+                      <tr key={a.id}>
+                        <td><div className="font-medium">Advance to {a.worker}</div>{a.note && <div className="text-[12px] text-muted">{a.note}</div>}</td>
+                        <td><ModeBadge mode={a.payment_type} /></td>
+                        <td className="r num font-semibold">{rs(a.amount)}</td>
+                      </tr>
+                    ))}
+                    {s.refunds.map(r => (
+                      <tr key={r.id}>
+                        <td><div className="font-medium">Refund on {r.invoice_no}</div><div className="text-[12px] text-muted">{r.customer}</div></td>
+                        <td>{r.mode === "CREDIT" ? <span className="text-[12px] text-muted">Adjusted in dues</span> : <ModeBadge mode={r.mode} />}</td>
+                        <td className="r num font-semibold">{rs(r.amount)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </Panel>
           </div>
+
+          <Panel title="Staff">
+            <p className="text-[13.5px]">
+              <span className="font-semibold text-leaf">{s.workers.present.length} present</span>
+              {s.workers.present.length > 0 && <>: {s.workers.present.map(w => w.name).join(", ")}</>}.{" "}
+              {s.workers.absent.length > 0 && <><span className="font-semibold text-danger">{s.workers.absent.length} absent</span>: {s.workers.absent.map(w => w.name).join(", ")}. </>}
+              {s.workers.unmarked > 0 && <span className="text-warn">{s.workers.unmarked} not marked. </span>}
+              Wages earned today: <span className="num font-semibold">{rs(s.workers.wagesEarned)}</span> (paid with the monthly salary).
+            </p>
+          </Panel>
         </div>
-      </>}
+      )}
     </div>
   );
 }

@@ -1,315 +1,363 @@
 "use client";
-import { useEffect, useState, useRef } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import CompanySearch from "@/components/CompanySearch";
+import { Badge, Field, Grade, MODE_OPTIONS, MoneyInput, PageHeader, Panel, Segmented, SkuTag, cx, rs, useUI } from "@/components/ui";
+import { IconPrinter, IconTrash, IconCheck } from "@/components/icons";
+import { api, errorText } from "@/lib/api-client";
+import { useApi } from "@/components/useApi";
+import { GST_RATE, isValidGstin } from "@/lib/gst";
+import { CATEGORY_LABEL } from "@/lib/catalog";
+import { MODE_LABEL, round2 } from "@/lib/money";
+import { localDateString } from "@/lib/dates";
+import { useAccess } from "@/components/useAccess";
+import { WARRANTY_OPTIONS, normalizeSerial, serialRequired, type WarrantyCode } from "@/lib/item-text";
+import type { BusinessSettings } from "@/lib/settings";
 
-const rs  = (n: number) => "₹" + Number(n).toLocaleString("en-IN");
-const inp: React.CSSProperties = { padding: "7px 10px", border: "1px solid #ddd", borderRadius: 7, fontSize: 13, width: "100%", boxSizing: "border-box" };
-const lbl: React.CSSProperties = { fontSize: 12, color: "#666", display: "block", marginBottom: 4 };
+type Item = {
+  id: string; sku: string; brand: string; model_name: string; specs_summary: string | null; serial_number: string | null;
+  grade: string | null; category: string; stock_type: "INDIVIDUAL" | "BULK_QTY"; quantity: number;
+  selling_price: string; cost_price: string; status: string;
+};
+// warranty: null until changed on this sale, which means the default for the category from Settings
+type Line = { item: Item; qty: number; price: string; discount: string; warranty: WarrantyCode | null; serial: string };
 
-const GST_RATE = 0.18; // 18% GST
+/** A unit that must leave with a serial number but has none on record yet. */
+const needsSerial = (i: Item) => serialRequired(i) && !i.serial_number;
+type Booking = { id: string; booking_no: string; customer_name: string; phone: string | null; total_price: string; advance: number; item: Item | null; description: string };
+type Pay = "CASH" | "GPAY" | "BANK" | "CREDIT";
 
-export default function Sale() {
-  const [allItems, setAllItems] = useState<any[]>([]);
-  const [cart, setCart]           = useState<any[]>([]);
-  const [custName, setCustName]   = useState("");
-  const [custPhone, setCustPhone] = useState("");
+const lineTotal = (l: Line) => Math.max(0, (Number(l.price) || 0) * l.qty - (Number(l.discount) || 0));
+
+export default function SalePage() {
+  return <Suspense fallback={null}><Sale /></Suspense>;
+}
+
+function Sale() {
+  const { toast } = useUI();
+  const access = useAccess();
+  // Delivering an advance booking: /sale?booking=<id>
+  const bookingId = useSearchParams().get("booking");
+  const [cart, setCart] = useState<Line[]>([]);
+  const [scan, setScan] = useState("");
+  const [scanErr, setScanErr] = useState("");
   const [companyId, setCompanyId] = useState("");
-  // Payment
-  const [paymentType, setPaymentType] = useState<"CASH" | "GPAY" | "CREDIT">("CASH");
-  const [paymentRef, setPaymentRef]   = useState("");
-  const [isGst, setIsGst]             = useState(false);
-  const [buyerGst, setBuyerGst]       = useState("");
-  const [scanVal, setScanVal]         = useState("");
-  const [scanErr, setScanErr]         = useState("");
-  const [saving, setSaving]           = useState(false);
-  const [done, setDone]               = useState<any>(null);
+  const [custName, setCustName] = useState("");
+  const [custPhone, setCustPhone] = useState("");
+  const [pay, setPay] = useState<Pay>("CASH");
+  const [payRef, setPayRef] = useState("");
+  const [paidNow, setPaidNow] = useState("");
+  const [paidNowMode, setPaidNowMode] = useState<"CASH" | "GPAY" | "BANK">("CASH");
+  const [dueDate, setDueDate] = useState("");
+  const [isGst, setIsGst] = useState(false);
+  const [buyerGst, setBuyerGst] = useState("");
+  const [notes, setNotes] = useState("");
+  const [booking, setBooking] = useState<Booking | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [done, setDone] = useState<null | { id: string; invoice_no: string; total: number; balance: number; phone: string; name: string; pay: Pay }>(null);
   const scanRef = useRef<HTMLInputElement>(null);
-  const router  = useRouter();
+
+  const { data: stock, reload: loadItems } = useApi<Item[]>("/api/items?status=IN_STOCK");
+  const { data: settings } = useApi<BusinessSettings>("/api/settings");
+  const warrantyOf = (l: Line): WarrantyCode | "" => l.warranty ?? settings?.warranty_defaults[l.item.category] ?? "";
+  // After a unit without a serial is added, its serial box takes the next scan.
+  const focusSerialFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!focusSerialFor.current) return;
+    document.getElementById(`serial-${focusSerialFor.current}`)?.focus();
+    focusSerialFor.current = null;
+  }, [cart]);
+  const items = useMemo(() => (stock ?? []).filter(i => i.stock_type === "INDIVIDUAL" || i.quantity > 0), [stock]);
 
   useEffect(() => {
-    fetch("/api/items?status=IN_STOCK").then(r => r.json()).then(setAllItems);
-  }, []);
+    if (!bookingId) return;
+    api<Booking>(`/api/bookings/${bookingId}`).then(b => {
+      setBooking(b);
+      setCustName(b.customer_name);
+      setCustPhone(b.phone ?? "");
+      setNotes(`Booking ${b.booking_no}: ${b.description}`);
+      if (b.item) setCart([{ item: b.item, qty: 1, price: String(Number(b.total_price)), discount: "", warranty: null, serial: "" }]);
+    }).catch(e => toast(errorText(e), "error"));
+  }, [bookingId, toast]);
 
+  const suggestions = useMemo(() => {
+    const q = scan.trim().toLowerCase();
+    if (q.length < 2) return [];
+    return items.filter(i =>
+      `${i.sku} ${i.brand} ${i.model_name} ${i.serial_number ?? ""} ${i.specs_summary ?? ""}`.toLowerCase().includes(q),
+    ).slice(0, 8);
+  }, [scan, items]);
 
-  function addToCart(sku: string) {
-    const item = allItems.find(i => i.sku === sku.toUpperCase().trim());
-    if (!item) { setScanErr(`"${sku}" not found`); return; }
-    if (item.status !== "IN_STOCK") { setScanErr(`${item.sku} is ${item.status}`); return; }
+  function add(item: Item) {
     setScanErr("");
-    if (item.stock_type === "BULK_QTY") {
-      const ex = cart.find(c => c.sku === item.sku);
-      if (ex) {
-        if (ex.qty >= item.quantity) { setScanErr(`Only ${item.quantity} in stock`); return; }
-        setCart(p => p.map(c => c.sku === item.sku ? { ...c, qty: c.qty + 1, total: c.unitPrice * (c.qty + 1) } : c));
-      } else {
-        setCart(p => [...p, { id: item.id, sku: item.sku, name: `${item.brand} ${item.model_name}`, type: "BULK_QTY", qty: 1, unitPrice: Number(item.selling_price), total: Number(item.selling_price), cost: Number(item.cost_price), maxQty: item.quantity }]);
-      }
+    const existing = cart.find(l => l.item.id === item.id);
+    if (existing) {
+      if (item.stock_type === "INDIVIDUAL") { setScanErr(`${item.sku} is already in the cart`); return; }
+      if (existing.qty >= item.quantity) { setScanErr(`Only ${item.quantity} of ${item.sku} in stock`); return; }
+      setCart(c => c.map(l => l.item.id === item.id ? { ...l, qty: l.qty + 1 } : l));
     } else {
-      if (cart.find(c => c.sku === item.sku)) { setScanErr(`${item.sku} already in cart`); return; }
-      setCart(p => [...p, { id: item.id, sku: item.sku, name: `${item.brand} ${item.model_name}`, type: "INDIVIDUAL", qty: 1, unitPrice: Number(item.selling_price), total: Number(item.selling_price), cost: Number(item.cost_price), maxQty: 1 }]);
+      setCart(c => [...c, { item, qty: 1, price: String(Number(item.selling_price)), discount: "", warranty: null, serial: "" }]);
+      if (needsSerial(item)) focusSerialFor.current = item.id;
     }
-    setScanVal(""); scanRef.current?.focus();
+    setScan("");
+    scanRef.current?.focus();
   }
 
-  function handleScan(e: React.KeyboardEvent<HTMLInputElement>) {
+  function onScanKey(e: React.KeyboardEvent<HTMLInputElement>) {
     if (e.key !== "Enter") return;
-    addToCart(scanVal);
+    e.preventDefault();
+    const code = scan.trim().toUpperCase();
+    if (!code) return;
+    const exact = items.find(i => i.sku === code || (i.serial_number && i.serial_number.toUpperCase() === code));
+    if (exact) return add(exact);
+    if (suggestions.length === 1) return add(suggestions[0]);
+    setScanErr(suggestions.length ? "Several items match. Pick one from the list." : `Nothing in stock matches “${scan.trim()}”`);
   }
 
-  function updateQty(sku: string, qty: number) {
-    if (qty < 1) return;
-    setCart(p => p.map(c => c.sku === sku ? { ...c, qty, total: c.unitPrice * qty } : c));
+  const update = (id: string, patch: Partial<Line>) => setCart(c => c.map(l => l.item.id === id ? { ...l, ...patch } : l));
+
+  const subtotal = round2(cart.reduce((a, l) => a + lineTotal(l), 0));
+  const gst = isGst ? round2(subtotal * GST_RATE) : 0;
+  const total = round2(subtotal + gst);
+  const advance = booking?.advance ?? 0;
+  const toCollect = round2(Math.max(0, total - advance));
+  const margin = round2(cart.reduce((a, l) => a + lineTotal(l) - Number(l.item.cost_price) * l.qty, 0));
+
+  function pickCompany(c: { id: string; name: string; gst_number: string | null; phone: string | null } | null) {
+    setCompanyId(c?.id ?? "");
+    if (c) {
+      setCustName(c.name);
+      if (c.phone && !custPhone) setCustPhone(c.phone);
+      if (c.gst_number) { setBuyerGst(c.gst_number); setIsGst(true); }
+    }
   }
-
-  function updatePrice(sku: string, price: number) {
-    setCart(p => p.map(c => c.sku === sku ? { ...c, unitPrice: price, total: price * c.qty } : c));
-  }
-
-  function removeFromCart(sku: string) { setCart(p => p.filter(c => c.sku !== sku)); }
-
-  const subtotal  = cart.reduce((a, c) => a + c.total, 0);
-  const gstAmount = isGst ? subtotal * GST_RATE : 0;
-  const grandTotal = subtotal + gstAmount;
 
   async function checkout() {
-    if (!custName) { alert("Enter customer name"); return; }
-    if (!cart.length) { alert("Cart is empty"); return; }
-    if (paymentType === "GPAY" && !paymentRef) { alert("Enter UPI / GPay reference number"); return; }
-    if (isGst && !buyerGst) { alert("Enter buyer GST number for GST invoice"); return; }
+    if (!custName.trim()) return toast("Enter the customer's name", "error");
+    if (!cart.length) return toast("Scan at least one item", "error");
+    if (pay === "GPAY" && !payRef.trim()) return toast("Enter the UPI transaction ID", "error");
+    if (isGst && buyerGst.trim() && !isValidGstin(buyerGst.trim().toUpperCase())) return toast("Buyer GSTIN looks wrong. It should be 15 characters, like 27ABCDE1234F1Z5", "error");
+    if (cart.some(l => !(Number(l.price) > 0))) return toast("Every item needs a price", "error");
+    const noSerial = cart.find(l => needsSerial(l.item) && !normalizeSerial(l.serial));
+    if (noSerial) return toast(`Scan or type the serial number of ${noSerial.item.sku}`, "error");
+    const noWarranty = cart.find(l => !warrantyOf(l));
+    if (noWarranty) return toast(`Choose the warranty for ${noWarranty.item.sku}`, "error");
+
     setSaving(true);
-    const res = await fetch("/api/orders", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        customer:     { name: custName, phone: custPhone },
-        companyId:    companyId || undefined,
-        payment_type: paymentType,
-        payment_ref:  paymentRef || undefined,
-        is_gst:       isGst,
-        buyer_gst:    isGst ? buyerGst : undefined,
-        gst_amount:   isGst ? gstAmount : undefined,
-        lines: cart.map(c => ({ itemId: c.id, quantity: c.qty, unit_price: c.unitPrice, discount: 0 })),
-      }),
-    });
-    setSaving(false);
-    if (!res.ok) { const err = await res.json(); alert(err.error || "Failed"); return; }
-    const order = await res.json();
-    setDone({ order, cart: [...cart], custName, subtotal, gstAmount, grandTotal, paymentType, paymentRef, isGst, buyerGst });
-    setCart([]); setCustName(""); setCustPhone(""); setCompanyId(""); setPaymentType("CASH"); setPaymentRef(""); setIsGst(false); setBuyerGst("");
+    try {
+      const order = await api<{ id: string; invoice_no: string; total: string; money: { balance: number } }>("/api/orders", {
+        body: {
+          customer:      { name: custName.trim(), phone: custPhone.trim() || undefined },
+          companyId:     companyId || undefined,
+          payment_type:  pay,
+          payment_ref:   payRef.trim() || undefined,
+          paid_now:      pay === "CREDIT" && Number(paidNow) > 0 ? Number(paidNow) : undefined,
+          paid_now_mode: pay === "CREDIT" ? paidNowMode : undefined,
+          due_date:      pay === "CREDIT" && dueDate ? dueDate : undefined,
+          is_gst:        isGst,
+          buyer_gst:     isGst && buyerGst.trim() ? buyerGst.trim().toUpperCase() : undefined,
+          bookingId:     booking?.id,
+          notes:         notes.trim() || undefined,
+          lines: cart.map(l => ({
+            itemId: l.item.id, quantity: l.qty, unit_price: Number(l.price), discount: Number(l.discount) || 0,
+            warranty: warrantyOf(l) || undefined,
+            serial_number: needsSerial(l.item) ? l.serial.trim() : undefined,
+          })),
+        },
+      });
+      setDone({ id: order.id, invoice_no: order.invoice_no, total: Number(order.total), balance: order.money.balance, phone: custPhone.trim(), name: custName.trim(), pay });
+      setCart([]); setCompanyId(""); setCustName(""); setCustPhone(""); setPay("CASH"); setPayRef("");
+      setPaidNow(""); setDueDate(""); setIsGst(false); setBuyerGst(""); setNotes(""); setBooking(null);
+      if (booking) window.history.replaceState(null, "", "/sale");
+      loadItems();
+    } catch (e) {
+      toast(errorText(e), "error");
+      loadItems(); // stock may have changed
+    } finally {
+      setSaving(false);
+    }
   }
 
-  // ── Success screen ──────────────────────────────────────
   if (done) {
+    const waText = encodeURIComponent(`Thank you for your purchase. Invoice ${done.invoice_no}, total ${rs(done.total)}${done.balance > 0 ? `, balance due ${rs(done.balance)}` : ""}.`);
+    const waPhone = done.phone.replace(/\D/g, "");
     return (
-      <div style={{ maxWidth: 560, margin: "2rem auto" }}>
-        <div style={{ background: "#fff", border: "1px solid #eee", borderRadius: 12, padding: "2rem", textAlign: "center" }}>
-          <div style={{ width: 52, height: 52, borderRadius: "50%", background: "#e8f5e9", display: "flex", alignItems: "center", justifyContent: "center", margin: "0 auto 1rem", fontSize: 22 }}>✓</div>
-          <h2 style={{ fontSize: 20, fontWeight: 700, marginBottom: 4 }}>Sale complete!</h2>
-          <p style={{ color: "#888", fontSize: 13, marginBottom: "1.5rem" }}>
-            {done.order.invoice_no} · {new Date().toLocaleDateString("en-IN")} ·{" "}
-            <span style={{ fontWeight: 600, color: done.paymentType === "CASH" ? "#2e7d32" : done.paymentType === "GPAY" ? "#1565c0" : "#c62828" }}>
-              {done.paymentType}{done.paymentRef ? ` — ${done.paymentRef}` : ""}
-            </span>
-          </p>
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13, marginBottom: "1rem", textAlign: "left" }}>
-            <thead><tr style={{ background: "#fafafa" }}>
-              {["Item", "Qty", "Price", "Total"].map(h => <th key={h} style={{ padding: "6px 8px", fontSize: 12, color: "#555", borderBottom: "1px solid #eee" }}>{h}</th>)}
-            </tr></thead>
-            <tbody>
-              {done.cart.map((c: any) => (
-                <tr key={c.sku} style={{ borderBottom: "1px solid #f5f5f5" }}>
-                  <td style={{ padding: "6px 8px" }}>{c.name}</td>
-                  <td style={{ padding: "6px 8px" }}>{c.qty}</td>
-                  <td style={{ padding: "6px 8px" }}>{rs(c.unitPrice)}</td>
-                  <td style={{ padding: "6px 8px", fontWeight: 600 }}>{rs(c.total)}</td>
-                </tr>
-              ))}
-              {done.isGst && <>
-                <tr><td colSpan={3} style={{ padding: "6px 8px", textAlign: "right", color: "#555" }}>Subtotal</td><td style={{ padding: "6px 8px" }}>{rs(done.subtotal)}</td></tr>
-                <tr><td colSpan={3} style={{ padding: "6px 8px", textAlign: "right", color: "#555" }}>GST 18%</td><td style={{ padding: "6px 8px" }}>{rs(done.gstAmount)}</td></tr>
-              </>}
-              <tr><td colSpan={3} style={{ padding: "10px 8px", fontWeight: 700, textAlign: "right" }}>Total</td><td style={{ padding: "10px 8px", fontWeight: 700, fontSize: 16 }}>{rs(done.grandTotal)}</td></tr>
-            </tbody>
-          </table>
-          <div style={{ display: "flex", gap: 8 }}>
-            <a href={`/api/orders/${done.order.id}/invoice`} target="_blank"
-              style={{ flex: 1, padding: "10px", background: "#000", color: "#fff", textDecoration: "none", borderRadius: 8, fontSize: 13, fontWeight: 600, textAlign: "center" }}>
-              📄 {done.isGst ? "GST Invoice" : "Invoice"}
-            </a>
-            <button onClick={() => setDone(null)}
-              style={{ flex: 1, padding: "10px", background: "#f5f5f5", border: "none", borderRadius: 8, cursor: "pointer", fontSize: 13, fontWeight: 600 }}>
-              New sale
-            </button>
+      <div className="mx-auto max-w-[520px] pt-6">
+        <Panel>
+          <div className="py-4 text-center">
+            <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-leaf-tint text-leaf"><IconCheck size={24} /></div>
+            <h1 className="font-display text-[24px] font-semibold">Sale saved</h1>
+            <p className="mt-1 text-muted">{done.invoice_no} for {done.name}</p>
+            <p className="num mt-4 text-[34px] font-semibold">{rs(done.total)}</p>
+            <p className="mt-1 text-[13.5px]">
+              {done.balance > 0
+                ? <span className="font-semibold text-danger">Balance due {rs(done.balance)}</span>
+                : <span className="text-leaf">Paid by {MODE_LABEL[done.pay]}</span>}
+            </p>
+            <div className="mt-6 flex flex-wrap justify-center gap-2">
+              <a className="btn btn-dark" href={`/api/orders/${done.id}/invoice`} target="_blank" rel="noreferrer"><IconPrinter size={16} /> Print invoice</a>
+              {waPhone.length >= 10 && (
+                <a className="btn btn-outline" href={`https://wa.me/${waPhone.length === 10 ? "91" + waPhone : waPhone}?text=${waText}`} target="_blank" rel="noreferrer">Send on WhatsApp</a>
+              )}
+              <button className="btn btn-primary" onClick={() => { setDone(null); setTimeout(() => scanRef.current?.focus(), 0); }}>Start next sale</button>
+            </div>
           </div>
-        </div>
+        </Panel>
       </div>
     );
   }
 
-  // ── Sale form ───────────────────────────────────────────
   return (
     <div>
-      <h1 style={{ fontSize: 22, fontWeight: 700, marginBottom: "1.25rem" }}>New sale</h1>
-      <div style={{ display: "grid", gridTemplateColumns: "1fr 380px", gap: "1.5rem", alignItems: "start" }}>
-        {/* Left */}
-        <div>
-          {/* Customer */}
-          <div style={{ background: "#fff", border: "1px solid #eee", borderRadius: 12, padding: "1.25rem", marginBottom: "1rem" }}>
-            <h2 style={{ fontSize: 15, fontWeight: 600, marginBottom: "0.75rem" }}>Customer details</h2>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px,1fr))", gap: 12 }}>
-              <div style={{ gridColumn: "1/-1" }}>
-                <label style={lbl}>Company (from masters)</label>
-                <CompanySearch
-                  type="BUYER"
-                  value={companyId}
-                  onChange={company => {
-                    setCompanyId(company?.id || "");
-                    if (company?.name) setCustName(company.name);
-                    if (company?.gst_number) { setBuyerGst(company.gst_number); setIsGst(true); }
-                  }}
-                  placeholder="Type company name or short form (e.g. SCW)..."
-                />
-              </div>
-              <div>
-                <label style={lbl}>Customer name *</label>
-                <input value={custName} onChange={e => setCustName(e.target.value)} placeholder="Priya Sharma..." style={inp} />
-              </div>
-              <div>
-                <label style={lbl}>Phone</label>
-                <input value={custPhone} onChange={e => setCustPhone(e.target.value)} placeholder="98XXXXXXXX" style={inp} />
-              </div>
-            </div>
-          </div>
+      <PageHeader title="New sale" description="Scan the barcode on each item, or type a SKU, serial number or model." />
+      {booking && (
+        <div className="mb-4 flex flex-wrap items-center gap-3 rounded-[8px] border border-tag bg-tag-tint px-4 py-3 text-[13.5px]">
+          <Badge tone="dark">{booking.booking_no}</Badge>
+          <span>Delivering booking for <strong>{booking.customer_name}</strong>. Advance received <strong className="num">{rs(booking.advance)}</strong> is taken off this bill.</span>
+        </div>
+      )}
 
-          {/* Payment */}
-          <div style={{ background: "#fff", border: "1px solid #eee", borderRadius: 12, padding: "1.25rem", marginBottom: "1rem" }}>
-            <h2 style={{ fontSize: 15, fontWeight: 600, marginBottom: "0.75rem" }}>Payment details</h2>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(180px,1fr))", gap: 12 }}>
-              <div>
-                <label style={lbl}>Payment type</label>
-                <div style={{ display: "flex", gap: 8 }}>
-                  {(["CASH", "GPAY", "CREDIT"] as const).map(t => (
-                    <button key={t} onClick={() => setPaymentType(t)}
-                      style={{
-                        flex: 1, padding: "8px", border: "1px solid",
-                        borderColor: paymentType === t ? (t === "CASH" ? "#2e7d32" : t === "GPAY" ? "#1565c0" : "#c62828") : "#ddd",
-                        borderRadius: 8, cursor: "pointer", fontSize: 13, fontWeight: paymentType === t ? 700 : 400,
-                        background: paymentType === t ? (t === "CASH" ? "#e8f5e9" : t === "GPAY" ? "#e3f2fd" : "#fdecea") : "#fff",
-                        color: paymentType === t ? (t === "CASH" ? "#2e7d32" : t === "GPAY" ? "#1565c0" : "#c62828") : "#555",
-                      }}>
-                      {t === "CASH" ? "💵 Cash" : t === "GPAY" ? "📱 GPay" : "🔖 Credit"}
+      <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_380px]">
+        <div className="space-y-5">
+          <Panel>
+            <div className="relative">
+              <input ref={scanRef} className="scan" value={scan} autoFocus
+                onChange={e => { setScan(e.target.value); setScanErr(""); }} onKeyDown={onScanKey}
+                placeholder="Scan barcode or type SKU, serial or model" aria-label="Scan or search item" />
+              {suggestions.length > 0 && (
+                <div className="absolute left-0 right-0 top-full z-[50] mt-1 overflow-hidden rounded-[8px] border border-line bg-white shadow-[0_12px_32px_rgba(18,30,26,.16)]">
+                  {suggestions.map(i => (
+                    <button key={i.id} type="button" onClick={() => add(i)}
+                      className="flex w-full items-center gap-3 border-b border-line-soft px-3 py-2 text-left last:border-0 hover:bg-paper">
+                      <SkuTag sku={i.sku} />
+                      <span className="min-w-0 flex-1 truncate text-[13.5px]"><strong>{i.brand} {i.model_name}</strong> <span className="text-muted">{i.specs_summary}</span></span>
+                      {i.stock_type === "BULK_QTY" ? <span className="text-[12.5px] text-muted">{i.quantity} in stock</span> : <Grade g={i.grade} />}
+                      <span className="num w-20 text-right font-semibold">{rs(Number(i.selling_price))}</span>
                     </button>
                   ))}
                 </div>
-              </div>
-              {paymentType === "GPAY" && (
-                <div>
-                  <label style={lbl}>UPI / GPay reference number *</label>
-                  <input value={paymentRef} onChange={e => setPaymentRef(e.target.value)} placeholder="Transaction ID..." style={inp} />
-                </div>
-              )}
-              {paymentType === "CREDIT" && (
-                <div>
-                  <label style={lbl}>Credit reference / notes</label>
-                  <input value={paymentRef} onChange={e => setPaymentRef(e.target.value)} placeholder="PO number, cheque no..." style={inp} />
-                </div>
               )}
             </div>
+            {scanErr && <p className="mt-2 text-[13px] text-danger" role="alert">{scanErr}</p>}
+          </Panel>
 
-            {/* GST toggle */}
-            <div style={{ marginTop: 12, display: "flex", alignItems: "center", gap: 12 }}>
-              <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 13 }}>
-                <input type="checkbox" checked={isGst} onChange={e => setIsGst(e.target.checked)} style={{ width: 16, height: 16 }} />
-                GST invoice (18%)
-              </label>
-              {isGst && (
-                <input value={buyerGst} onChange={e => setBuyerGst(e.target.value)} placeholder="Buyer GST number *" style={{ ...inp, maxWidth: 220 }} />
-              )}
-            </div>
-            {isGst && (
-              <p style={{ fontSize: 12, color: "#1565c0", marginTop: 6 }}>
-                GST @ 18% will be added to the invoice. Subtotal + GST = Grand total.
-              </p>
+          <Panel title={`Cart${cart.length ? ` (${cart.length})` : ""}`} flush>
+            {!cart.length ? (
+              <p className="px-4 py-10 text-center text-[13.5px] text-muted">Scanned items appear here. A USB scanner types the code and presses Enter for you.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="table">
+                  <thead><tr><th>Item</th><th className="c">Qty</th><th className="r">Price</th><th className="r">Discount</th><th className="r">Amount</th><th /></tr></thead>
+                  <tbody>
+                    {cart.map(l => (
+                      <tr key={l.item.id}>
+                        <td className="min-w-[220px]">
+                          <div className="flex items-center gap-2"><SkuTag sku={l.item.sku} /><Grade g={l.item.grade} /></div>
+                          <div className="mt-1 font-semibold">{l.item.brand} {l.item.model_name}</div>
+                          <div className="text-[12px] text-muted">{[CATEGORY_LABEL[l.item.category], l.item.specs_summary, l.item.serial_number && `S/N ${l.item.serial_number}`].filter(Boolean).join(", ")}</div>
+                          {needsSerial(l.item) && (
+                            <label className="mt-2 flex items-center gap-2">
+                              <span className={cx("w-[86px] shrink-0 text-[12px] font-semibold", normalizeSerial(l.serial) ? "text-ink-soft" : "text-danger")}>Serial no.</span>
+                              <input id={`serial-${l.item.id}`} className="input num h-8 w-[180px] uppercase" value={l.serial}
+                                placeholder="Scan the sticker" aria-label={`Serial number of ${l.item.sku}`}
+                                onChange={e => update(l.item.id, { serial: e.target.value })}
+                                onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); scanRef.current?.focus(); } }} />
+                            </label>
+                          )}
+                          <label className="mt-1.5 flex items-center gap-2">
+                            <span className={cx("w-[86px] shrink-0 text-[12px] font-semibold", warrantyOf(l) ? "text-ink-soft" : "text-danger")}>Warranty</span>
+                            <select className="input h-8 w-[180px] py-0" value={warrantyOf(l)} aria-label={`Warranty for ${l.item.sku}`}
+                              onChange={e => update(l.item.id, { warranty: (e.target.value || null) as WarrantyCode | null })}>
+                              {!warrantyOf(l) && <option value="">Choose warranty</option>}
+                              {WARRANTY_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                            </select>
+                          </label>
+                        </td>
+                        <td className="c">
+                          {l.item.stock_type === "BULK_QTY" ? (
+                            <div className="inline-flex items-center rounded-[6px] border border-line">
+                              <button className="h-8 w-8 text-[16px]" aria-label="Less" onClick={() => l.qty > 1 && update(l.item.id, { qty: l.qty - 1 })}>−</button>
+                              <span className="num w-8 text-center">{l.qty}</span>
+                              <button className="h-8 w-8 text-[16px]" aria-label="More" onClick={() => l.qty < l.item.quantity ? update(l.item.id, { qty: l.qty + 1 }) : setScanErr(`Only ${l.item.quantity} in stock`)}>+</button>
+                            </div>
+                          ) : <span className="num">1</span>}
+                        </td>
+                        <td className="r"><MoneyInput className="ml-auto w-[110px]" value={l.price} onChange={v => update(l.item.id, { price: v })} aria-label="Price" /></td>
+                        <td className="r"><MoneyInput className="ml-auto w-[90px]" value={l.discount} onChange={v => update(l.item.id, { discount: v })} aria-label="Discount" /></td>
+                        <td className="r num font-semibold">{rs(lineTotal(l))}</td>
+                        <td className="r">
+                          {!(booking?.item && booking.item.id === l.item.id) && (
+                            <button className="btn btn-ghost btn-sm" aria-label={`Remove ${l.item.sku}`} onClick={() => setCart(c => c.filter(x => x.item.id !== l.item.id))}><IconTrash size={15} /></button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
-          </div>
-
-          {/* Scan */}
-          <div style={{ background: "#fff", border: "1px solid #eee", borderRadius: 12, padding: "1.25rem" }}>
-            <h2 style={{ fontSize: 15, fontWeight: 600, marginBottom: "0.75rem" }}>Scan items</h2>
-            <input ref={scanRef} value={scanVal} onChange={e => setScanVal(e.target.value)} onKeyDown={handleScan}
-              placeholder="🔫 Scan barcode or type SKU + Enter (e.g. ITEM-001)" style={{ ...inp, fontSize: 14 }} autoFocus />
-            {scanErr && <p style={{ fontSize: 12, color: "#c62828", marginTop: 6 }}>{scanErr}</p>}
-            <p style={{ fontSize: 12, color: "#888", marginTop: 8 }}>USB barcode scanner types + presses Enter automatically.</p>
-            <div style={{ marginTop: "0.75rem" }}>
-              <p style={{ fontSize: 12, color: "#666", marginBottom: 6 }}>Or click to add:</p>
-              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                {allItems.slice(0, 8).map(i => (
-                  <button key={i.id} onClick={() => addToCart(i.sku)}
-                    style={{ fontSize: 11, padding: "3px 10px", border: "1px solid #ddd", borderRadius: 6, cursor: "pointer", background: "#fafafa" }}>
-                    <span style={{ fontFamily: "monospace" }}>{i.sku}</span> · {i.brand} {i.model_name}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
+          </Panel>
         </div>
 
-        {/* Cart */}
-        <div style={{ background: "#fff", border: "1px solid #eee", borderRadius: 12, padding: "1.25rem", position: "sticky", top: 80 }}>
-          <h2 style={{ fontSize: 15, fontWeight: 600, marginBottom: "0.75rem" }}>Cart {cart.length > 0 && `(${cart.length})`}</h2>
-          {!cart.length && <p style={{ fontSize: 13, color: "#888", textAlign: "center", padding: "1.5rem 0" }}>Scan items to add</p>}
-
-          {cart.map(c => (
-            <div key={c.sku} style={{ borderBottom: "1px solid #f5f5f5", paddingBottom: "0.75rem", marginBottom: "0.75rem" }}>
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
-                <div>
-                  <p style={{ fontSize: 13, fontWeight: 600, margin: 0 }}>{c.name}</p>
-                  <p style={{ fontSize: 11, fontFamily: "monospace", color: "#888", margin: 0 }}>{c.sku}</p>
-                </div>
-                <button onClick={() => removeFromCart(c.sku)} style={{ background: "none", border: "none", color: "#c62828", cursor: "pointer", fontSize: 16, padding: 0 }}>✕</button>
+        <div className="space-y-5 xl:sticky xl:top-6">
+          <Panel title="Customer">
+            <div className="space-y-3">
+              <Field label="Company (optional)">
+                <CompanySearch type="BUYER" value={companyId} onChange={pickCompany} placeholder="Search saved buyers…" />
+              </Field>
+              <div className="grid grid-cols-2 gap-3">
+                <Field label="Name" required><input className="input" value={custName} onChange={e => setCustName(e.target.value)} /></Field>
+                <Field label="Phone"><input className="input" inputMode="tel" value={custPhone} onChange={e => setCustPhone(e.target.value)} /></Field>
               </div>
-              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                {c.type === "BULK_QTY" && (
-                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                    <button onClick={() => updateQty(c.sku, c.qty - 1)} style={{ width: 28, height: 28, border: "1px solid #ddd", borderRadius: 6, cursor: "pointer", background: "#fff" }}>−</button>
-                    <span style={{ fontSize: 13, minWidth: 24, textAlign: "center" }}>{c.qty}</span>
-                    <button onClick={() => c.qty < c.maxQty && updateQty(c.sku, c.qty + 1)} style={{ width: 28, height: 28, border: "1px solid #ddd", borderRadius: 6, cursor: "pointer", background: "#fff" }}>+</button>
-                  </div>
-                )}
-                <span style={{ fontSize: 12, color: "#888" }}>@</span>
-                <input type="number" value={c.unitPrice} onChange={e => updatePrice(c.sku, Number(e.target.value))}
-                  style={{ width: 90, padding: "4px 8px", border: "1px solid #ddd", borderRadius: 6, fontSize: 13 }} />
-                <span style={{ fontSize: 13, fontWeight: 700, marginLeft: "auto" }}>{rs(c.total)}</span>
-              </div>
-            </div>
-          ))}
-
-          {cart.length > 0 && <>
-            <div style={{ borderTop: "2px solid #f0f0f0", paddingTop: "0.75rem", marginTop: 4 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                <span style={{ fontSize: 13, color: "#555" }}>Subtotal</span>
-                <span style={{ fontSize: 13 }}>{rs(subtotal)}</span>
-              </div>
+              <label className="flex cursor-pointer items-center gap-2 text-[13.5px]">
+                <input type="checkbox" className="h-4 w-4 accent-[var(--color-leaf)]" checked={isGst} onChange={e => setIsGst(e.target.checked)} />
+                GST tax invoice (18%)
+              </label>
               {isGst && (
-                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                  <span style={{ fontSize: 13, color: "#1565c0" }}>GST 18%</span>
-                  <span style={{ fontSize: 13, color: "#1565c0" }}>+ {rs(gstAmount)}</span>
+                <Field label="Buyer GSTIN" hint="Leave blank for a walk-in customer. Fill it for a business buyer so they can claim input credit.">
+                  <input className="input uppercase" value={buyerGst} maxLength={15} onChange={e => setBuyerGst(e.target.value.toUpperCase())} placeholder="27ABCDE1234F1Z5" />
+                </Field>
+              )}
+            </div>
+          </Panel>
+
+          <Panel title="Payment">
+            <div className="space-y-3">
+              <Segmented<Pay> value={pay} onChange={setPay} ariaLabel="Payment mode"
+                options={[...MODE_OPTIONS, { value: "CREDIT", label: "Credit" }]} />
+              {pay === "GPAY" && <Field label="UPI transaction ID" required><input className="input" value={payRef} onChange={e => setPayRef(e.target.value)} /></Field>}
+              {pay === "BANK" && <Field label="Cheque / NEFT reference"><input className="input" value={payRef} onChange={e => setPayRef(e.target.value)} /></Field>}
+              {pay === "CREDIT" && (
+                <div className="space-y-3 rounded-[8px] bg-warn-tint p-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <Field label="Paid now (optional)"><MoneyInput value={paidNow} onChange={setPaidNow} /></Field>
+                    <Field label="Due date"><input type="date" className="input" min={localDateString()} value={dueDate} onChange={e => setDueDate(e.target.value)} /></Field>
+                  </div>
+                  {Number(paidNow) > 0 && <Segmented value={paidNowMode} onChange={setPaidNowMode} options={MODE_OPTIONS} ariaLabel="Paid now by" />}
+                  <Field label="Reference (PO, cheque no.)"><input className="input" value={payRef} onChange={e => setPayRef(e.target.value)} /></Field>
                 </div>
               )}
-              <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                <span style={{ fontWeight: 700 }}>Grand Total</span>
-                <span style={{ fontWeight: 700, fontSize: 18 }}>{rs(grandTotal)}</span>
-              </div>
-              <p style={{ fontSize: 12, color: "#2e7d32", marginBottom: "0.75rem" }}>
-                Profit: {rs(cart.reduce((a, c) => a + (c.unitPrice - c.cost) * c.qty, 0))}
-              </p>
+              <Field label="Note on invoice (optional)"><input className="input" value={notes} onChange={e => setNotes(e.target.value)} /></Field>
             </div>
-            <button onClick={checkout} disabled={saving}
-              style={{ width: "100%", padding: "12px", background: "#000", color: "#fff", border: "none", borderRadius: 8, cursor: "pointer", fontSize: 14, fontWeight: 700 }}>
-              {saving ? "Processing..." : `✅ Confirm ${paymentType} sale`}
+          </Panel>
+
+          <Panel>
+            <dl className="space-y-1.5 text-[13.5px]">
+              <div className="flex justify-between"><dt className="text-muted">{isGst ? "Taxable value" : "Subtotal"}</dt><dd className="num">{rs(subtotal)}</dd></div>
+              {isGst && <div className="flex justify-between"><dt className="text-muted">GST 18%</dt><dd className="num">{rs(gst)}</dd></div>}
+              <div className="flex items-baseline justify-between border-t border-line pt-2">
+                <dt className="font-semibold">Total</dt><dd className="num text-[26px] font-semibold">{rs(total)}</dd>
+              </div>
+              {advance > 0 && <div className="flex justify-between"><dt className="text-muted">Advance already paid</dt><dd className="num">− {rs(advance)}</dd></div>}
+              {pay === "CREDIT"
+                ? <div className="flex justify-between font-semibold text-warn"><dt>Goes on credit</dt><dd className="num">{rs(Math.max(0, toCollect - (Number(paidNow) || 0)))}</dd></div>
+                : advance > 0 && <div className="flex justify-between font-semibold"><dt>Collect now</dt><dd className="num">{rs(toCollect)}</dd></div>}
+              {cart.length > 0 && access.can("see_costs") && <div className="flex justify-between text-[12.5px]"><dt className="text-muted">Margin on this bill</dt><dd className={`num ${margin < 0 ? "text-danger" : "text-leaf"}`}>{rs(margin)}</dd></div>}
+            </dl>
+            <button className="btn btn-primary btn-lg mt-4 w-full" disabled={saving || !cart.length} onClick={checkout}>
+              {saving ? "Saving…" : "Complete sale"}
             </button>
-          </>}
+          </Panel>
         </div>
       </div>
     </div>
