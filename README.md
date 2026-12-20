@@ -223,6 +223,53 @@ StockPad. Everyone else gets their own login, made on the **Users** page.
   could read what is sent. Use HTTPS (item 4) on any network you do not control.
 - Anyone with full access to the PC itself can read `.env` and the database.
 
+## Demo copy for showing clients
+
+Show StockPad to a new client on a separate demo database filled with sample data, never on a
+shop's real database: everything clicked in a demo becomes a real bill. The walkthrough to follow
+is in `docs\demo-plan.html` (open it in a browser and print it).
+
+The sample data is a fictional shop, "Laptop Hub (Demo)": suppliers, laptops, desktops,
+monitors and parts with serial numbers, a week of cash, UPI, credit and GST bills, an overdue
+bill, a booking, a return, expenses, staff attendance and two logins: the manager `priya`
+(password `Manager#2026`) and the staff member `ravi` (`Counter#2026`). You log in as the owner
+from your own `.env`. The dates are relative to the day the script runs, so on the day of each
+demo, recreate the demo database.
+
+In PowerShell, in the StockPad folder (change `18` to your PostgreSQL version and use your
+PostgreSQL password):
+
+1. Window 1, create the demo database and start StockPad on it:
+   ```
+   $pg = "C:\Program Files\PostgreSQL\18\bin"
+   & "$pg\createdb.exe" -U postgres stockpad_demo
+   $env:DATABASE_URL="postgresql://postgres:PASSWORD@localhost:5432/stockpad_demo"
+   npx prisma db push
+   npm run build
+   npm run start
+   ```
+2. Window 2, fill it (StockPad must be running, and the script asks for your owner email and
+   password):
+   ```
+   $env:DATABASE_URL="postgresql://postgres:PASSWORD@localhost:5432/stockpad_demo"
+   npm run demo-data
+   ```
+   It prints the bill, item and booking numbers the demo plan uses.
+
+To recreate it on a later day, leave window 1 running and in window 2 run:
+```
+$pg = "C:\Program Files\PostgreSQL\18\bin"
+& "$pg\dropdb.exe" -U postgres --force stockpad_demo
+& "$pg\createdb.exe" -U postgres stockpad_demo
+$env:DATABASE_URL="postgresql://postgres:PASSWORD@localhost:5432/stockpad_demo"
+npx prisma db push
+npm run demo-data
+```
+
+Always set `$env:DATABASE_URL` in the same window first: without it, `npx prisma db push` would
+use the database in `.env`. The script refuses a database whose name does not contain "demo",
+one that already has data, and one the running StockPad is not using.
+
 ## Development
 
 ```
