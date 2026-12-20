@@ -10,6 +10,7 @@
     "backup": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/backup.ps1",
     "hash-password": "node scripts/hash-password.mjs",
     "new-secret": "node scripts/new-secret.mjs",
+    "demo-data": "node scripts/demo-data.mjs",
     "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --import ./tests/unit/resolve-ts.mjs --test \"tests/unit/*.test.mjs\"",
     "test:e2e": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/e2e.mjs",
     "test:users": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON tests/users.mjs",
